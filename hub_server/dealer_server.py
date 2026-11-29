@@ -5418,25 +5418,10 @@ HTML_PAGE = """<!DOCTYPE html>
                             </div>
                         </div>
 
-                        <!-- Barcode Representation -->
-                        <div style="display: flex; justify-content: center; margin-bottom: 16px;">
-                            <div style="display: flex; gap: 2px; height: 32px; align-items: flex-end; opacity: 0.85;">
-                                <div style="width: 3px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 1px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 4px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 2px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 5px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 2px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 3px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 1px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 4px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 2px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 6px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 2px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 4px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 1px; height: 100%; background: #00f0ff;"></div>
-                                <div style="width: 3px; height: 100%; background: #00f0ff;"></div>
-                            </div>
+                        <!-- Unique Device QR Code -->
+                        <div style="display: flex; flex-direction: column; align-items: center; margin-bottom: 16px;">
+                            <img id="lbl-qr-code" src="" alt="Device QR Code" style="width: 108px; height: 108px; border-radius: 8px; border: 1px solid rgba(0, 240, 255, 0.35); background: #060b14; padding: 4px;" />
+                            <div style="font-size: 9px; color: #64748b; margin-top: 4px; letter-spacing: 0.5px;">SCAN TO OPEN GATEWAY GUI</div>
                         </div>
 
                         <div class="no-print" style="display: flex; justify-content: center; gap: 12px;">
@@ -8020,6 +8005,8 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             const elLoop = document.getElementById('lbl-loopback-mode');
 
             if (elSn) elSn.innerText = sn;
+            const elQr = document.getElementById('lbl-qr-code');
+            if (elQr) elQr.src = '/api/qr?sn=' + encodeURIComponent(sn);
             if (elMac) elMac.innerText = mac;
             if (elTitle) elTitle.innerText = title ? `${title} (${model})` : `GAVASAH Gateway (${model})`;
             if (elBadge) {
@@ -12302,6 +12289,114 @@ class DealerPortalHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # 1b. Caddy On-Demand TLS Verification Endpoint
+        elif parsed.path == '/api/qr':
+            from urllib.parse import quote
+            qs = parse_qs(parsed.query)
+            sn = (qs.get('sn', [''])[0] or '').strip()
+            if not sn:
+                self.send_response(400)
+                self.end_headers()
+                return
+            target_url = f"https://dealer.gavasah.com/device/{quote(sn, safe='')}"
+            try:
+                p = subprocess.run(
+                    ['qrencode', '-t', 'SVG', '-o', '-', '-m', '2', '--foreground=00f0ff', '--background=060b14', target_url],
+                    capture_output=True, timeout=5
+                )
+                svg_bytes = p.stdout if p.returncode == 0 and p.stdout else b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"></svg>'
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/svg+xml; charset=utf-8')
+                self.send_header('Content-Length', str(len(svg_bytes)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(svg_bytes)
+            except Exception as e:
+                self.send_json(500, {'error': str(e)})
+            return
+
+        elif parsed.path.startswith('/device/'):
+            from urllib.parse import unquote
+            import html as _html
+            sn = unquote(parsed.path[len('/device/'):]).strip()
+            dev = None
+            client = None
+            with DB_LOCK:
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM gateway_devices WHERE UPPER(serial_number) = UPPER(?)", (sn,))
+                d_row = cur.fetchone()
+                if d_row:
+                    dev = dict(d_row)
+                    if dev.get('linked_client_id'):
+                        cur.execute("SELECT * FROM clients WHERE client_id = ?", (dev['linked_client_id'],))
+                        c_row = cur.fetchone()
+                        if c_row:
+                            client = dict(c_row)
+                if not client and sn:
+                    cur.execute("SELECT * FROM clients WHERE UPPER(serial_number) = UPPER(?)", (sn,))
+                    c_row = cur.fetchone()
+                    if c_row:
+                        client = dict(c_row)
+                conn.close()
+
+            is_active = bool(client and str(client.get('approval_status') or 'approved').lower() == 'approved' and client.get('domain'))
+            if is_active:
+                self.send_response(302)
+                self.send_header('Location', f"https://{client['domain']}/")
+                self.end_headers()
+                return
+
+            status_label = 'NOT ACTIVATED'
+            if client:
+                st = str(client.get('approval_status') or '').upper()
+                if st in ('DEACTIVATED', 'REJECTED', 'PENDING'):
+                    status_label = st
+            mac_str = _html.escape((dev or client or {}).get('mac_address') or 'Unassigned')
+            model_str = _html.escape((dev or {}).get('model') or 'GAVASAH Smart Gateway')
+            sn_esc = _html.escape(sn or 'Unknown')
+            gui_html = f'''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Activate the Device | GAVASAH</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{ background: #060913; color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }}
+  .card {{ max-width: 480px; width: 100%; background: linear-gradient(180deg, #0e172a 0%, #090e1b 100%); border: 1px solid rgba(0, 240, 255, 0.35); border-radius: 18px; padding: 36px 28px; text-align: center; box-shadow: 0 24px 60px rgba(0,0,0,0.7); }}
+  .brand {{ font-size: 18px; font-weight: 900; letter-spacing: 2px; color: #00f0ff; margin-bottom: 4px; }}
+  .sub {{ font-size: 10px; color: #64748b; letter-spacing: 1px; margin-bottom: 22px; }}
+  .icon {{ font-size: 46px; margin-bottom: 12px; }}
+  .badge {{ display: inline-block; background: rgba(239, 68, 68, 0.16); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); font-size: 11px; font-weight: 800; padding: 5px 12px; border-radius: 999px; margin-bottom: 14px; }}
+  h1 {{ font-size: 24px; color: #ffffff; margin-bottom: 10px; }}
+  p {{ font-size: 14px; color: #94a3b8; line-height: 1.5; margin-bottom: 20px; }}
+  .meta {{ background: rgba(15, 23, 42, 0.75); border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 10px; padding: 14px; font-family: monospace; font-size: 12px; text-align: left; color: #cbd5e1; line-height: 1.7; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">GAVASAH</div>
+    <div class="sub">SOFT TECH PRIVATE LIMITED</div>
+    <div class="icon">🔒</div>
+    <div class="badge">{status_label}</div>
+    <h1>Activate the device</h1>
+    <p>This Gavasah Gateway is not yet activated or has been deactivated by your dealer. Please activate the device in the Dealer Dashboard to access its GUI.</p>
+    <div class="meta">
+      <div><b>Serial Number:</b> {sn_esc}</div>
+      <div><b>Model:</b> {model_str}</div>
+      <div><b>MAC Address:</b> {mac_str}</div>
+    </div>
+  </div>
+</body>
+</html>'''
+            body_b = gui_html.encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body_b)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body_b)
+            return
+
         elif parsed.path == '/api/caddy-ask':
             qs = parse_qs(parsed.query)
             domain = qs.get('domain', [''])[0].strip().lower()
