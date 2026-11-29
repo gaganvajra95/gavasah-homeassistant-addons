@@ -2011,7 +2011,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 margin: 0 !important;
                 padding: 0 !important;
                 overflow: hidden !important;
-                background: #060b14 !important;
+                background: transparent !important;
             }
             body * {
                 visibility: hidden !important;
@@ -2025,7 +2025,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 top: 0 !important;
                 width: 8cm !important;
                 height: 4cm !important;
-                background: #060b14 !important;
+                background: transparent !important;
                 display: block !important;
                 padding: 0 !important;
                 margin: 0 !important;
@@ -5444,7 +5444,7 @@ HTML_PAGE = """<!DOCTYPE html>
                             <div style="width: 2.1cm; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; justify-content: space-between; text-align: center;">
                                 <div>
                                     <span id="lbl-device-badge" style="display: inline-block; background: #00f0ff; color: #000; font-weight: 800; font-size: 6.5px; padding: 2px 4px; border-radius: 3px; white-space: nowrap;">OFFLINE AUTONOMOUS</span>
-                                    <div id="lbl-device-subtitle" style="font-size: 6.5px; color: #94a3b8; margin-top: 2px; line-height: 1.1;">KNXnet/IP Router</div>
+                                    <div id="lbl-device-subtitle" style="font-size: 7.5px; font-weight: 900; color: #f8fafc; margin-top: 2px; line-height: 1.1;">Home Assistant</div>
                                 </div>
                                 <img id="lbl-qr-code" src="" alt="QR" style="width: 1.95cm; height: 1.95cm; border-radius: 4px; border: 1px solid rgba(0, 240, 255, 0.35); background: #060b14; padding: 2px;" />
                                 <div style="font-size: 6px; color: #64748b; letter-spacing: 0.3px;">SCAN FOR GUI</div>
@@ -8040,7 +8040,7 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                 elBadge.innerText = isKnx ? 'OFFLINE AUTONOMOUS' : 'CLOUD CONNECTED';
                 elBadge.style.background = isKnx ? '#00f0ff' : '#10b981';
             }
-            if (elSub) elSub.innerText = isKnx ? 'KNXnet/IP Router (Bau091A)' : 'Smart Gateway Controller';
+            if (elSub) elSub.innerText = 'Home Assistant';
             if (elLoop) {
                 elLoop.innerHTML = isKnx 
                     ? '<span style="color: #64748b;">LOOPBACK: </span><b style="color: #34d399;">127.0.0.1:3671</b>'
