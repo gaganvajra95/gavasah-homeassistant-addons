@@ -1994,12 +1994,24 @@ HTML_PAGE = """<!DOCTYPE html>
             display: none !important;
         }
 
-        /* Printable Factory Hardware Label Styles (Exact Dashboard Color Preservation) */
+        /* Printable Factory Hardware Label Styles (8cm x 4cm Sticker, Exact Color) */
+        @page {
+            size: 8cm 4cm;
+            margin: 0;
+        }
         @media print {
             * {
                 -webkit-print-color-adjust: exact !important;
                 print-color-adjust: exact !important;
                 color-adjust: exact !important;
+            }
+            html, body {
+                width: 8cm !important;
+                height: 4cm !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                overflow: hidden !important;
+                background: #060b14 !important;
             }
             body * {
                 visibility: hidden !important;
@@ -2011,24 +2023,27 @@ HTML_PAGE = """<!DOCTYPE html>
                 position: fixed !important;
                 left: 0 !important;
                 top: 0 !important;
-                width: 100vw !important;
-                height: 100vh !important;
-                background: #060913 !important;
-                display: flex !important;
-                align-items: center !important;
-                justify-content: center !important;
+                width: 8cm !important;
+                height: 4cm !important;
+                background: #060b14 !important;
+                display: block !important;
                 padding: 0 !important;
                 margin: 0 !important;
                 z-index: 999999 !important;
             }
             .factory-print-card {
-                border: 2px dashed rgba(0, 240, 255, 0.4) !important;
+                position: relative !important;
+                width: 8cm !important;
+                height: 4cm !important;
+                max-width: 8cm !important;
+                box-sizing: border-box !important;
+                border: 1.5px dashed rgba(0, 240, 255, 0.5) !important;
                 background: #060b14 !important;
-                border-radius: 12px !important;
+                border-radius: 4px !important;
                 box-shadow: none !important;
-                width: 460px !important;
-                max-width: 460px !important;
-                padding: 24px !important;
+                padding: 0.52cm 0.22cm 0.16cm 0.22cm !important;
+                margin: 0 !important;
+                overflow: hidden !important;
             }
             .no-print {
                 display: none !important;
@@ -5384,54 +5399,66 @@ HTML_PAGE = """<!DOCTYPE html>
                     </div>
                 </div>
 
-                <!-- Shared Factory Label Preview Section -->
+                <!-- Shared Factory Label Preview Section (8cm x 4cm Sticker) -->
                 <div id="printable-factory-label-area" style="display: none; margin-bottom: 24px;">
-                    <div class="factory-print-card" style="border: 2px dashed rgba(0, 240, 255, 0.4); background: rgba(0, 0, 0, 0.3); border-radius: 12px; padding: 24px; max-width: 460px; margin: 0 auto; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
-                        <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #00f0ff; padding-bottom: 8px; margin-bottom: 12px;">
-                            <div>
-                                <div style="font-size: 18px; font-weight: 900; letter-spacing: 2px; color: #00f0ff;">GAVASAH</div>
-                                <div style="font-size: 9px; font-weight: 700; letter-spacing: 1px; color: #94a3b8;">SOFT TECH PRIVATE LIMITED</div>
+                    <div class="factory-print-card" style="position: relative; border: 1.5px dashed rgba(0, 240, 255, 0.5); background: #060b14; border-radius: 8px; padding: 0.52cm 0.22cm 0.16cm 0.22cm; width: 8cm; height: 4cm; box-sizing: border-box; margin: 0 auto; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+                        <!-- Top Port Markings: LAN (top-left) & + AUX - (top-left + 3cm) -->
+                        <div style="position: absolute; top: 0.08cm; left: 0.22cm; display: inline-flex; align-items: center; gap: 4px; font-size: 9px; font-weight: 900; color: #00f0ff; letter-spacing: 0.5px;">
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#00f0ff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="14" rx="2"/><path d="M7 17v4M17 17v4M12 17v4M8 7h8M9 11h6"/></svg>
+                            <span>LAN</span>
+                        </div>
+                        <div style="position: absolute; top: 0.08cm; left: 3cm; font-size: 9px; font-weight: 900; color: #f8fafc; letter-spacing: 0.6px;">
+                            + AUX -
+                        </div>
+
+                        <div style="display: flex; justify-content: space-between; align-items: stretch; gap: 0.18cm; height: 100%;">
+                            <!-- Left Column: Brand, Model, Serial, MAC/Loopback -->
+                            <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: space-between;">
+                                <div style="border-bottom: 1.5px solid #00f0ff; padding-bottom: 3px;">
+                                    <div style="font-size: 13px; font-weight: 900; letter-spacing: 1.5px; color: #00f0ff; line-height: 1.1;">GAVASAH</div>
+                                    <div style="font-size: 7px; font-weight: 700; letter-spacing: 0.8px; color: #94a3b8;">SOFT TECH PRIVATE LIMITED</div>
+                                </div>
+
+                                <div>
+                                    <div style="font-size: 6.5px; color: #64748b; font-weight: 700; letter-spacing: 0.4px;">DEVICE DESIGNATION & MODEL</div>
+                                    <div id="lbl-device-title" style="font-size: 9.5px; font-weight: 800; color: #fff; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">GAVASAH KNX IP Router (GAVASAH-GW-01)</div>
+                                </div>
+
+                                <div style="background: rgba(0, 240, 255, 0.06); border: 1px solid rgba(0, 240, 255, 0.25); border-radius: 5px; padding: 3px 5px; text-align: center;">
+                                    <div style="font-size: 6.5px; color: #94a3b8; font-weight: 700; letter-spacing: 0.6px;">DEVICE SERIAL NUMBER</div>
+                                    <div id="lbl-serial-number" style="font-size: 12px; font-weight: 900; letter-spacing: 1px; color: #00f0ff; font-family: 'JetBrains Mono', monospace; line-height: 1.2;">--:--:--:--:--:--</div>
+                                    <div style="font-size: 6px; color: #64748b;">Dealer Onboarding Key &bull; Retained Across Resets</div>
+                                </div>
+
+                                <div style="display: flex; justify-content: space-between; gap: 4px; font-size: 7.5px; font-family: 'JetBrains Mono', monospace;">
+                                    <div style="background: rgba(255,255,255,0.03); padding: 2px 4px; border-radius: 3px; white-space: nowrap;">
+                                        <span style="color: #64748b;">MAC:</span><b id="lbl-mac-address" style="color: #cbd5e1;">--:--:--:--:--:--</b>
+                                    </div>
+                                    <div id="lbl-loopback-mode" style="background: rgba(255,255,255,0.03); padding: 2px 4px; border-radius: 3px; white-space: nowrap;">
+                                        <span style="color: #64748b;">LOOP:</span><b style="color: #34d399;">127.0.0.1:3671</b>
+                                    </div>
+                                </div>
                             </div>
-                            <div style="text-align: right;">
-                                <span id="lbl-device-badge" style="display: inline-block; background: #00f0ff; color: #000; font-weight: 800; font-size: 10px; padding: 2px 6px; border-radius: 3px;">OFFLINE AUTONOMOUS</span>
-                                <div id="lbl-device-subtitle" style="font-size: 9px; color: #94a3b8; margin-top: 2px;">Smart Automation Gateway</div>
+
+                            <!-- Right Column: Badge + Unique QR Code -->
+                            <div style="width: 2.1cm; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; justify-content: space-between; text-align: center;">
+                                <div>
+                                    <span id="lbl-device-badge" style="display: inline-block; background: #00f0ff; color: #000; font-weight: 800; font-size: 6.5px; padding: 2px 4px; border-radius: 3px; white-space: nowrap;">OFFLINE AUTONOMOUS</span>
+                                    <div id="lbl-device-subtitle" style="font-size: 6.5px; color: #94a3b8; margin-top: 2px; line-height: 1.1;">KNXnet/IP Router</div>
+                                </div>
+                                <img id="lbl-qr-code" src="" alt="QR" style="width: 1.95cm; height: 1.95cm; border-radius: 4px; border: 1px solid rgba(0, 240, 255, 0.35); background: #060b14; padding: 2px;" />
+                                <div style="font-size: 6px; color: #64748b; letter-spacing: 0.3px;">SCAN FOR GUI</div>
                             </div>
                         </div>
+                    </div>
 
-                        <div style="margin-bottom: 14px;">
-                            <div style="font-size: 10px; color: #64748b; font-weight: 700; letter-spacing: 0.5px;">DEVICE DESIGNATION & MODEL</div>
-                            <div id="lbl-device-title" style="font-size: 15px; font-weight: 800; color: #fff; letter-spacing: 0.5px;">GAVASAH KNX IP Router (GAVASAH-GW-01)</div>
-                        </div>
-
-                        <div style="background: rgba(0, 240, 255, 0.05); border: 1px solid rgba(0, 240, 255, 0.2); border-radius: 8px; padding: 12px; text-align: center; margin-bottom: 14px;">
-                            <div style="font-size: 10px; color: #94a3b8; font-weight: 700; letter-spacing: 1px;">DEVICE SERIAL NUMBER</div>
-                            <div id="lbl-serial-number" style="font-size: 24px; font-weight: 900; letter-spacing: 2px; color: #00f0ff; font-family: 'JetBrains Mono', monospace; margin: 4px 0;">--:--:--:--:--:--</div>
-                            <div style="font-size: 10px; color: #64748b;">Dealer Onboarding Key &bull; Retained Across Client Resets</div>
-                        </div>
-
-                        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 11px; margin-bottom: 14px; font-family: 'JetBrains Mono', monospace;">
-                            <div style="background: rgba(255,255,255,0.02); padding: 6px 8px; border-radius: 6px;">
-                                <span style="color: #64748b;">MAC: </span><b id="lbl-mac-address" style="color: #cbd5e1;">--:--:--:--:--:--</b>
-                            </div>
-                            <div id="lbl-loopback-mode" style="background: rgba(255,255,255,0.02); padding: 6px 8px; border-radius: 6px;">
-                                <span style="color: #64748b;">LOOPBACK: </span><b style="color: #34d399;">127.0.0.1:3671</b>
-                            </div>
-                        </div>
-
-                        <!-- Unique Device QR Code -->
-                        <div style="display: flex; flex-direction: column; align-items: center; margin-bottom: 16px;">
-                            <img id="lbl-qr-code" src="" alt="Device QR Code" style="width: 108px; height: 108px; border-radius: 8px; border: 1px solid rgba(0, 240, 255, 0.35); background: #060b14; padding: 4px;" />
-                            <div style="font-size: 9px; color: #64748b; margin-top: 4px; letter-spacing: 0.5px;">SCAN TO OPEN GATEWAY GUI</div>
-                        </div>
-
-                        <div class="no-print" style="display: flex; justify-content: center; gap: 12px;">
-                            <button type="button" class="btn-action" style="background: #10b981; color: #fff; font-weight: 700; padding: 10px 24px;" onclick="window.print()">
-                                🖨️ Print Hardware Label
-                            </button>
-                            <button type="button" class="btn-sm" style="padding: 10px 16px;" onclick="copyLabelSerialNumber()">
-                                📋 Copy Serial
-                            </button>
-                        </div>
+                    <div class="no-print" style="display: flex; justify-content: center; gap: 12px; margin-top: 14px;">
+                        <button type="button" class="btn-action" style="background: #10b981; color: #fff; font-weight: 700; padding: 10px 24px;" onclick="window.print()">
+                            🖨️ Print Hardware Label (8cm &times; 4cm)
+                        </button>
+                        <button type="button" class="btn-sm" style="padding: 10px 16px;" onclick="copyLabelSerialNumber()">
+                            📋 Copy Serial
+                        </button>
                     </div>
                 </div>
 
