@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.4.0"
+ADDON_VERSION = "1.4.1"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 60
 STABILIZATION_SEC = 300
@@ -176,6 +176,17 @@ def set_local_unmonitored_toggle(key, monitored, opts):
     s = set(cur)
     if monitored:
         s.discard(key)
+        if key.startswith("z2m_") and "zigbee" in s:
+            s.discard("zigbee")
+            addons_resp = supervisor_get("addons")
+            addons_list = addons_resp.get("addons", []) if isinstance(addons_resp, dict) else []
+            for a in addons_list:
+                sl = str(a.get("slug", "")).lower()
+                nm = str(a.get("name", "")).lower()
+                if "zigbee2mqtt" in sl or "zigbee2mqtt" in nm or "zigbee 2 mqtt" in nm:
+                    zk = f"z2m_{sl}"
+                    if zk != key:
+                        s.add(zk)
     else:
         s.add(key)
     new_list = sorted(list(s))
