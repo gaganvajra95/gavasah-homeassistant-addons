@@ -2013,12 +2013,12 @@ HTML_PAGE = """<!DOCTYPE html>
                 overflow: hidden !important;
                 background: transparent !important;
             }
-            body > *:not(.app-shell), .app-shell > *:not(.main-content),
-            .main-content > *:not(.content-area), .content-area > *:not(#printable-factory-label-area),
-            .sidebar, .topbar, .toast-container, .modal-backdrop {
+            body > *:not(#app-view), #app-view > *:not(.main-wrapper),
+            .main-wrapper > *:not(.content-container), .content-container > *:not(#printable-factory-label-area),
+            #sidebar, .sidebar, .topbar, .toast-container, .modal-backdrop {
                 display: none !important;
             }
-            .app-shell, .main-content, .content-area {
+            #app-view, .main-wrapper, .content-container {
                 display: block !important;
                 margin: 0 !important;
                 padding: 0 !important;
