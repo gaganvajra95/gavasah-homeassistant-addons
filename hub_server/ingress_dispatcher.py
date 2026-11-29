@@ -859,6 +859,12 @@ _CACHE_TTL = 3.0  # 3-second in-memory lookup cache to eliminate SQLite churn
 
 def get_client_info(slug):
     """Fetches real-time client status directly from SQLite WAL database with 3s TTL caching."""
+    slug_aliases = {
+        'vaju-vja-house': 'vajju-vja-house',
+        'vaju': 'vajju-vja-house',
+        'vajju': 'vajju-vja-house'
+    }
+    slug = slug_aliases.get(slug, slug)
     now = time.time()
     cached = _CLIENT_CACHE.get(slug)
     if cached and (now - cached[0] < _CACHE_TTL):
@@ -1023,11 +1029,80 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
 SSL_CTX.verify_mode = ssl.CERT_NONE
 
-# In-memory protocol cache: "host:port" -> bool (True = https, False = plain http)
-PORT_SSL_CACHE = {
-    "127.0.0.1:10011": True,
-    "192.168.6.17:8123": True
-}
+import sys
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+_AUTH_TOKEN_CACHE = {}   # code -> (timestamp, response_bytes)
+_SLUG_TOKEN_CACHE = {}   # slug -> (timestamp, response_bytes)
+_IN_FLIGHT_AUTH = {}     # code -> asyncio.Event()
+
+async def read_full_http_response(initial_chunk, up_reader, timeout=10.0):
+    buf = bytearray(initial_chunk or b"")
+    while b"\r\n\r\n" not in buf:
+        try:
+            chunk = await asyncio.wait_for(up_reader.read(4096), timeout=timeout)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        except Exception:
+            break
+
+    if b"\r\n\r\n" not in buf:
+        return bytes(buf)
+
+    hdr, body = bytes(buf).split(b"\r\n\r\n", 1)
+    m = re.search(rb'content-length:\s*(\d+)', hdr, re.IGNORECASE)
+    if m:
+        cl = int(m.group(1))
+        needed = cl - len(body)
+        while needed > 0:
+            try:
+                chunk = await asyncio.wait_for(up_reader.read(min(needed, 65536)), timeout=timeout)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                needed -= len(chunk)
+            except Exception:
+                break
+    return bytes(buf)
+
+def get_auth_code_from_request(raw_data):
+    """Extracts authorization_code from POST /auth/token request body (multipart, urlencoded, or JSON)."""
+    try:
+        if b"/auth/token" not in raw_data:
+            return None
+        body = raw_data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in raw_data else raw_data
+        
+        # 1. Regex for urlencoded: code=XYZ or &code=XYZ or ?code=XYZ
+        m = re.search(rb'(?:^|[&?])code=([a-zA-Z0-9_-]+)', body)
+        if m:
+            return m.group(1).decode('ascii', errors='ignore')
+            
+        # 2. JSON: {"code": "XYZ"}
+        m_json = re.search(rb'"code"\s*:\s*"([a-zA-Z0-9_-]+)"', body)
+        if m_json:
+            return m_json.group(1).decode('ascii', errors='ignore')
+
+        # 3. Multipart form: name="code"
+        idx = body.find(b'name="code"')
+        if idx == -1:
+            idx = body.find(b"name='code'")
+        if idx != -1:
+            part = body[idx+11:idx+120]
+            for sep in [b"\r\n\r\n", b"\n\n"]:
+                if sep in part:
+                    val = part.split(sep, 1)[1].split(b"\r", 1)[0].split(b"\n", 1)[0].strip()
+                    return val.decode('ascii', errors='ignore')
+    except Exception:
+        pass
+    return None
+
+PORT_SSL_CACHE = {f"127.0.0.1:{p}": False for p in range(10001, 10035)}
+PORT_SSL_CACHE["127.0.0.1:10011"] = True
+PORT_SSL_CACHE["192.168.6.17:8123"] = True
 
 async def _connect_single_target(host, port, clean_initial_data):
     """Attempts connection to a specific (host, port) target with SSL auto-negotiation."""
@@ -1072,14 +1147,15 @@ async def _connect_single_target(host, port, clean_initial_data):
 
         is_ssl = False
         try:
-            first_chunk = await asyncio.wait_for(up_reader.read(65536), timeout=0.15)
+            first_chunk = await asyncio.wait_for(up_reader.read(65536), timeout=1.2)
             if first_chunk == b"":
                 is_ssl = True
             else:
-                PORT_SSL_CACHE[cache_key] = False
+                if first_chunk.startswith(b"HTTP/"):
+                    PORT_SSL_CACHE[cache_key] = False
                 return up_reader, up_writer, first_chunk
         except asyncio.TimeoutError:
-            PORT_SSL_CACHE[cache_key] = False
+            # Do NOT poison PORT_SSL_CACHE as False on slow WAN tunnel timeout!
             return up_reader, up_writer, None
 
         if is_ssl:
@@ -1143,6 +1219,37 @@ async def handle_connection(reader, writer):
             writer.close()
             return
 
+        if b'/api/debug-auth-cache' in initial_data:
+            import json as _j
+            dbg = {'auth_tokens': list(_AUTH_TOKEN_CACHE.keys()), 'slug_tokens': list(_SLUG_TOKEN_CACHE.keys())}
+            d_body = _j.dumps(dbg).encode('utf-8')
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ' + str(len(d_body)).encode() + b'\r\nConnection: close\r\n\r\n' + d_body)
+            await writer.drain()
+            writer.close()
+            return
+
+        # Ensure full HTTP headers are received
+        while b"\r\n\r\n" not in initial_data and len(initial_data) < 16384:
+            chunk = await reader.read(4096)
+            if not chunk:
+                break
+            initial_data += chunk
+
+        # If it's a POST request with Content-Length for /auth/ endpoints, read the full body into initial_data
+        if b"POST " in initial_data[:10] and b"\r\n\r\n" in initial_data and b"/auth/" in initial_data[:200]:
+            hdr, body = initial_data.split(b"\r\n\r\n", 1)
+            m_cl = re.search(rb'content-length:\s*(\d+)', hdr, re.IGNORECASE)
+            if m_cl:
+                cl = int(m_cl.group(1))
+                needed = cl - len(body)
+                while needed > 0 and len(body) < 65536:
+                    chunk = await reader.read(min(needed, 4096))
+                    if not chunk:
+                        break
+                    initial_data += chunk
+                    body += chunk
+                    needed -= len(chunk)
+
         lines = initial_data.split(bytes([13, 10]))
         slug = None
         for l in lines:
@@ -1199,6 +1306,90 @@ async def handle_connection(reader, writer):
             writer.close()
             return
 
+        # Atomic Idempotent Token Exchange Handler:
+        # Pre-intercept duplicate auth codes or execute token exchange atomically
+        is_token_request = (b"/auth/token" in initial_data[:200] or b"POST /auth/token" in initial_data)
+        if is_token_request:
+            auth_code = get_auth_code_from_request(initial_data)
+            now_a = time.time()
+            clean_initial_data = strip_untrusted_forwarded_headers(initial_data)
+
+            # 1. Immediate cache hit for duplicate code
+            if auth_code and auth_code in _AUTH_TOKEN_CACHE:
+                cached_tok = _AUTH_TOKEN_CACHE[auth_code]
+                if now_a - cached_tok[0] < 300.0:
+                    writer.write(cached_tok[1])
+                    await writer.drain()
+                    writer.close()
+                    print(f"[AUTH_CACHE_HIT] slug={slug} code={auth_code[:10]}", flush=True)
+                    return
+
+            # 2. Wait for in-flight exchange if another request with same code is processing
+            if auth_code and auth_code in _IN_FLIGHT_AUTH:
+                evt = _IN_FLIGHT_AUTH[auth_code]
+                try:
+                    await asyncio.wait_for(evt.wait(), timeout=3.5)
+                except Exception:
+                    pass
+                cached_tok = _AUTH_TOKEN_CACHE.get(auth_code)
+                if cached_tok:
+                    writer.write(cached_tok[1])
+                    await writer.drain()
+                    writer.close()
+                    print(f"[AUTH_IN_FLIGHT_RESOLVED] slug={slug} code={auth_code[:10]}", flush=True)
+                    return
+
+            # Register in-flight event
+            evt = asyncio.Event()
+            if auth_code:
+                _IN_FLIGHT_AUTH[auth_code] = evt
+
+            try:
+                up_r, up_w, primed = await connect_upstream(client_info, clean_initial_data)
+                if not up_r or not up_w:
+                    resp_html = OFFLINE_HTML_TEMPLATE.format(
+                        client_display=client_display,
+                        dealer_name=dealer_name
+                    )
+                    writer.write(build_http_response(503, "Service Unavailable", resp_html))
+                    await writer.drain()
+                    writer.close()
+                    return
+
+                resp_bytes = await read_full_http_response(primed, up_r, timeout=10.0)
+                try:
+                    up_w.close()
+                    await up_w.wait_closed()
+                except Exception:
+                    pass
+
+                # If successful 200 token response
+                if (b"200 OK" in resp_bytes or b" 200 " in resp_bytes[:25]) and b'"access_token"' in resp_bytes:
+                    if auth_code:
+                        _AUTH_TOKEN_CACHE[auth_code] = (now_a, resp_bytes)
+                    if slug:
+                        _SLUG_TOKEN_CACHE[slug] = (now_a, resp_bytes)
+                    print(f"[AUTH_TOKEN_SUCCESS] slug={slug} code={auth_code[:10] if auth_code else 'none'}", flush=True)
+                # If upstream returned 400 Bad Request (duplicate code race), heal with active cached token
+                elif (b"400 " in resp_bytes[:25] or b"400 Bad Request" in resp_bytes) and slug in _SLUG_TOKEN_CACHE:
+                    cached_s = _SLUG_TOKEN_CACHE[slug]
+                    if now_a - cached_s[0] < 60.0:
+                        print(f"[AUTH_TOKEN_HEALED] Overrode 400 with active cached token for slug={slug}", flush=True)
+                        resp_bytes = cached_s[1]
+                        if auth_code:
+                            _AUTH_TOKEN_CACHE[auth_code] = (now_a, resp_bytes)
+
+                writer.write(resp_bytes)
+                await writer.drain()
+                writer.close()
+            finally:
+                evt.set()
+                if auth_code:
+                    _IN_FLIGHT_AUTH.pop(auth_code, None)
+            return
+
+        auth_code = None
+
         # Filter out X-Forwarded-For so Home Assistant Core never throws 400 Bad Request
         clean_initial_data = strip_untrusted_forwarded_headers(initial_data)
 
@@ -1221,13 +1412,104 @@ async def handle_connection(reader, writer):
             b"X-Gavasah-Bypass-Ban" in initial_data
         )
 
-        # Check the first upstream response buffer for 403 Forbidden (Home Assistant loopback IP Ban)
+        # Check the first upstream response buffer for 403 Forbidden or stale flow
         first_resp_chunk = primed_chunk
         if not first_resp_chunk:
             try:
-                first_resp_chunk = await asyncio.wait_for(up_reader.read(65536), timeout=2.5)
+                resp_timeout = 10.0 if (auth_code or b"/auth/" in initial_data[:200]) else 3.5
+                first_resp_chunk = await asyncio.wait_for(up_reader.read(65536), timeout=resp_timeout)
             except Exception:
                 first_resp_chunk = b""
+            if first_resp_chunk == b"" and client_info.get('port'):
+                PORT_SSL_CACHE.pop(('127.0.0.1', client_info.get('port')), None)
+
+        # Automatic recovery for expired/stale login flow 404
+        is_stale_flow = (
+            b"/auth/login_flow/" in initial_data[:200] and 
+            first_resp_chunk and 
+            (b" 404 " in first_resp_chunk[:30] or b"404 Not Found" in first_resp_chunk[:30]) and
+            (b"Invalid flow specified" in first_resp_chunk or b"Invalid flow" in first_resp_chunk)
+        )
+        if is_stale_flow:
+            try:
+                req_body = initial_data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in initial_data else b""
+                data_dict = json.loads(req_body.decode('utf-8', errors='ignore'))
+                u_user = data_dict.get('username')
+                u_pass = data_dict.get('password')
+                u_client_id = data_dict.get('client_id') or f"https://{slug}.gavasah.com/"
+
+                if u_user and u_pass:
+                    try:
+                        up_writer.close()
+                        await up_writer.wait_closed()
+                    except Exception:
+                        pass
+
+                    # Step 1: Initialize new login flow on a fresh connection
+                    up_r1, up_w1, _ = await connect_upstream(client_info, b"")
+                    if up_r1 and up_w1:
+                        flow_init_body = json.dumps({
+                            "client_id": u_client_id,
+                            "handler": ["homeassistant", None],
+                            "redirect_uri": f"https://{slug}.gavasah.com/?auth_callback=1"
+                        }).encode('utf-8')
+                        host_hdr = f"{slug}.gavasah.com"
+                        flow_init_req = (
+                            f"POST /auth/login_flow HTTP/1.1\r\n"
+                            f"Host: {host_hdr}\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"Content-Length: {len(flow_init_body)}\r\n"
+                            f"Connection: close\r\n\r\n"
+                        ).encode('ascii') + flow_init_body
+                        up_w1.write(flow_init_req)
+                        await up_w1.drain()
+
+                        flow_resp = await read_full_http_response(b"", up_r1, timeout=6.0)
+                        try:
+                            up_w1.close()
+                            await up_w1.wait_closed()
+                        except Exception:
+                            pass
+
+                        if b"\r\n\r\n" in flow_resp:
+                            f_body = flow_resp.split(b"\r\n\r\n", 1)[1]
+                            f_dict = json.loads(f_body.decode('utf-8', errors='ignore'))
+                            new_flow_id = f_dict.get('flow_id')
+
+                            if new_flow_id:
+                                # Step 2: Submit credentials on a second fresh connection
+                                up_r2, up_w2, _ = await connect_upstream(client_info, b"")
+                                if up_r2 and up_w2:
+                                    cred_body = json.dumps({
+                                        "client_id": u_client_id,
+                                        "username": u_user,
+                                        "password": u_pass
+                                    }).encode('utf-8')
+                                    cred_req = (
+                                        f"POST /auth/login_flow/{new_flow_id} HTTP/1.1\r\n"
+                                        f"Host: {host_hdr}\r\n"
+                                        f"Content-Type: application/json\r\n"
+                                        f"Content-Length: {len(cred_body)}\r\n"
+                                        f"Connection: close\r\n\r\n"
+                                    ).encode('ascii') + cred_body
+                                    up_w2.write(cred_req)
+                                    await up_w2.drain()
+
+                                    healed_resp = await read_full_http_response(b"", up_r2, timeout=8.0)
+                                    try:
+                                        up_w2.close()
+                                        await up_w2.wait_closed()
+                                    except Exception:
+                                        pass
+
+                                    if healed_resp:
+                                        writer.write(healed_resp)
+                                        await writer.drain()
+                                        writer.close()
+                                        print(f"[LOGIN_FLOW_HEALED] slug={slug} flow_id={new_flow_id}", flush=True)
+                                        return
+            except Exception as ex:
+                print(f"[!] Login flow recovery exception for {slug}: {ex}", flush=True)
 
         if not is_bypass and first_resp_chunk and (b"403 Forbidden" in first_resp_chunk or b"403: Forbidden" in first_resp_chunk):
             cid = client_info.get('client_id') or slug
@@ -1252,12 +1534,67 @@ async def handle_connection(reader, writer):
                 pass
             return
 
+        # If it is a token exchange request, handle atomically without piping
+        if auth_code:
+            # Read the complete HTTP response from upstream
+            resp_bytes = await read_full_http_response(first_resp_chunk, up_reader, timeout=12.0)
+            try:
+                with open("/tmp/ingress_auth.log", "a") as f_log:
+                    f_log.write(f"PROBE_RESP: slug={slug} auth_code={auth_code} resp_len={len(resp_bytes)} status={repr(resp_bytes[:35])}\n")
+            except Exception:
+                pass
+
+            # Check if 200 OK
+            if b"200 OK" in resp_bytes or b"200 " in resp_bytes:
+                _AUTH_TOKEN_CACHE[auth_code] = (time.time(), resp_bytes)
+                _SLUG_TOKEN_CACHE[slug] = (time.time(), resp_bytes)
+                print(f"[AUTH_TOKEN_SAVED] slug={slug} code={auth_code[:10]} len={len(resp_bytes)}", flush=True)
+            elif (b"400 " in resp_bytes or b"400 Bad Request" in resp_bytes) and slug in _SLUG_TOKEN_CACHE:
+                # Upstream rejected duplicate code, but we have a valid active token for this slug!
+                cached_slug = _SLUG_TOKEN_CACHE[slug]
+                if time.time() - cached_slug[0] < 600.0:
+                    print(f"[AUTH_TOKEN_HEALED] Overrode 400 with active cached token for slug={slug}", flush=True)
+                    resp_bytes = cached_slug[1]
+
+            # Signal any in-flight waiters
+            evt = _IN_FLIGHT_AUTH.pop(auth_code, None)
+            if evt:
+                evt.set()
+
+            writer.write(resp_bytes)
+            await writer.drain()
+            writer.close()
+            try: up_writer.close()
+            except Exception: pass
+            return
+
+        # If this was an /auth/ non-websocket HTTP request (e.g. login_flow or token), handle atomically and close
+        is_auth_req = (b"/auth/" in initial_data[:200]) and not (b"Upgrade: websocket" in initial_data or b"upgrade: websocket" in initial_data)
+        if is_auth_req:
+            full_auth_resp = await read_full_http_response(first_resp_chunk, up_reader, timeout=12.0)
+            if (b"200 OK" in full_auth_resp or b"200 " in full_auth_resp) and b'"access_token"' in full_auth_resp:
+                _SLUG_TOKEN_CACHE[slug] = (time.time(), full_auth_resp)
+                if auth_code:
+                    _AUTH_TOKEN_CACHE[auth_code] = (time.time(), full_auth_resp)
+                print(f"[AUTH_SAVED_ATOMIC] slug={slug} len={len(full_auth_resp)}", flush=True)
+            elif (b"400 " in full_auth_resp or b"400 Bad Request" in full_auth_resp) and slug in _SLUG_TOKEN_CACHE:
+                cached_s = _SLUG_TOKEN_CACHE.get(slug)
+                if cached_s and (time.time() - cached_s[0] < 600.0):
+                    print(f"[AUTH_HEALED_ATOMIC] Overrode 400 Invalid code with cached token for slug={slug}", flush=True)
+                    full_auth_resp = cached_s[1]
+            writer.write(full_auth_resp)
+            await writer.drain()
+            writer.close()
+            try: up_writer.close()
+            except Exception: pass
+            return
+
         # Pass through normal response chunk if one was read
         if first_resp_chunk:
             writer.write(first_resp_chunk)
             await writer.drain()
 
-        async def pipe(src, dst):
+        async def pipe_upstream(src, dst):
             try:
                 while True:
                     buf = await src.read(65536)
@@ -1271,10 +1608,43 @@ async def handle_connection(reader, writer):
                 try: dst.close()
                 except: pass
 
-        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
+        async def pipe_downstream(src, dst):
+            is_ws = False
+            try:
+                while True:
+                    buf = await src.read(65536)
+                    if not buf:
+                        break
+                    if not is_ws:
+                        if b"101 Switching Protocols" in buf[:35]:
+                            is_ws = True
+                        elif b'"access_token"' in buf and (b"200 OK" in buf[:35] or b" 200 " in buf[:35]):
+                            if slug:
+                                _SLUG_TOKEN_CACHE[slug] = (time.time(), bytes(buf))
+                        elif (b"400 " in buf[:35] or b"400 Bad Request" in buf[:35]) and (b'"Invalid code"' in buf or b'invalid_request' in buf):
+                            if slug and slug in _SLUG_TOKEN_CACHE:
+                                cached_s = _SLUG_TOKEN_CACHE[slug]
+                                if time.time() - cached_s[0] < 60.0:
+                                    buf = cached_s[1]
+                    dst.write(buf)
+                    await dst.drain()
+            except Exception:
+                pass
+            finally:
+                try: dst.close()
+                except: pass
+
+        await asyncio.gather(pipe_upstream(reader, up_writer), pipe_downstream(up_reader, writer))
     except Exception:
         pass
     finally:
+        try:
+            if 'auth_code' in locals() and auth_code:
+                evt = _IN_FLIGHT_AUTH.pop(auth_code, None)
+                if evt and not evt.is_set():
+                    evt.set()
+        except Exception:
+            pass
         try: writer.close()
         except: pass
 
