@@ -1994,8 +1994,13 @@ HTML_PAGE = """<!DOCTYPE html>
             display: none !important;
         }
 
-        /* Printable Factory Hardware Label Styles */
+        /* Printable Factory Hardware Label Styles (Exact Dashboard Color Preservation) */
         @media print {
+            * {
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+                color-adjust: exact !important;
+            }
             body * {
                 visibility: hidden !important;
             }
@@ -2008,7 +2013,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 top: 0 !important;
                 width: 100vw !important;
                 height: 100vh !important;
-                background: #ffffff !important;
+                background: #060913 !important;
                 display: flex !important;
                 align-items: center !important;
                 justify-content: center !important;
@@ -2017,15 +2022,13 @@ HTML_PAGE = """<!DOCTYPE html>
                 z-index: 999999 !important;
             }
             .factory-print-card {
-                border: 2px solid #000000 !important;
-                background: #ffffff !important;
-                color: #000000 !important;
+                border: 2px dashed rgba(0, 240, 255, 0.4) !important;
+                background: #060b14 !important;
+                border-radius: 12px !important;
                 box-shadow: none !important;
-                width: 380px !important;
-                padding: 16px !important;
-            }
-            .factory-print-card * {
-                color: #000000 !important;
+                width: 460px !important;
+                max-width: 460px !important;
+                padding: 24px !important;
             }
             .no-print {
                 display: none !important;
