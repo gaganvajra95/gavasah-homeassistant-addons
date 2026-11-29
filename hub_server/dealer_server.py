@@ -2013,23 +2013,27 @@ HTML_PAGE = """<!DOCTYPE html>
                 overflow: hidden !important;
                 background: transparent !important;
             }
-            body * {
-                visibility: hidden !important;
+            .sidebar, .topbar, .toast-container, .modal-backdrop,
+            .tab-pane:not(#tab-knx-init), #tab-knx-init > *:not(#printable-factory-label-area) {
+                display: none !important;
             }
-            #printable-factory-label-area, #printable-factory-label-area * {
-                visibility: visible !important;
+            .app-shell, .main-content, .content-area, #tab-knx-init {
+                display: block !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                width: 8cm !important;
+                height: 4cm !important;
+                overflow: hidden !important;
+                background: transparent !important;
             }
             #printable-factory-label-area {
-                position: fixed !important;
-                left: 0 !important;
-                top: 0 !important;
+                position: static !important;
                 width: 8cm !important;
                 height: 4cm !important;
                 background: transparent !important;
                 display: block !important;
                 padding: 0 !important;
                 margin: 0 !important;
-                z-index: 999999 !important;
             }
             .factory-print-card {
                 position: relative !important;
