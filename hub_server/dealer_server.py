@@ -5453,7 +5453,7 @@ HTML_PAGE = """<!DOCTYPE html>
                     </div>
 
                     <div class="no-print" style="display: flex; justify-content: center; gap: 12px; margin-top: 14px;">
-                        <button type="button" class="btn-action" style="background: #10b981; color: #fff; font-weight: 700; padding: 10px 24px;" onclick="window.print()">
+                        <button type="button" class="btn-action" style="background: #10b981; color: #fff; font-weight: 700; padding: 10px 24px;" onclick="printHardwareLabel()">
                             🖨️ Print Hardware Label (8cm &times; 4cm)
                         </button>
                         <button type="button" class="btn-sm" style="padding: 10px 16px;" onclick="copyLabelSerialNumber()">
@@ -8058,6 +8058,47 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             if (!currentInitiatedLabel || !currentInitiatedLabel.serial_number) return;
             navigator.clipboard.writeText(currentInitiatedLabel.serial_number);
             showToast(`Copied Serial Number: ${currentInitiatedLabel.serial_number}`, 'success');
+        }
+
+        function printHardwareLabel() {
+            const card = document.querySelector('#printable-factory-label-area .factory-print-card');
+            if (!card) { window.print(); return; }
+            const oldFrame = document.getElementById('gavasah-print-iframe');
+            if (oldFrame) oldFrame.remove();
+
+            const iframe = document.createElement('iframe');
+            iframe.id = 'gavasah-print-iframe';
+            iframe.style.position = 'fixed';
+            iframe.style.right = '0';
+            iframe.style.bottom = '0';
+            iframe.style.width = '0';
+            iframe.style.height = '0';
+            iframe.style.border = '0';
+            document.body.appendChild(iframe);
+
+            const doc = iframe.contentWindow.document;
+            doc.open();
+            doc.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><style>
+                @page { size: 8cm 4cm; margin: 0; }
+                * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; color-adjust: exact !important; }
+                html, body { margin: 0; padding: 0; width: 8cm; height: 4cm; overflow: hidden; background: transparent; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+                .factory-print-card { margin: 0 !important; box-shadow: none !important; width: 8cm !important; height: 4cm !important; }
+            </style></head><body>${card.outerHTML}</body></html>`);
+            doc.close();
+
+            const img = doc.getElementById('lbl-qr-code');
+            const doPrint = () => {
+                setTimeout(() => {
+                    iframe.contentWindow.focus();
+                    iframe.contentWindow.print();
+                }, 120);
+            };
+            if (img && !img.complete) {
+                img.onload = doPrint;
+                img.onerror = doPrint;
+            } else {
+                doPrint();
+            }
         }
 
         async function deleteGatewayDevicePermanently(sn) {
