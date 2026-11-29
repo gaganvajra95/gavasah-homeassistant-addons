@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.4.1"
+ADDON_VERSION = "1.5.0"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 60
 STABILIZATION_SEC = 300
@@ -50,6 +50,18 @@ STABILIZATION_SEC = 300
 UNMONITORED_CACHE_FILE = "/data/unmonitored_integrations.json"
 SELF_HEALING_CACHE_FILE = "/data/self_healing_registry.json"
 ACTIVATION_STATE_FILE = "/data/activation_state.json"
+LOCKED_PAUSED_FILE = "/data/locked_paused_state.json"
+
+TV_AUDIO_DOMAINS = {
+    "androidtv", "androidtv_remote", "samsungtv", "webostv", "lg_soundbar",
+    "lg_thinq", "braviatv", "apple_tv", "cast", "bluesound", "sonos",
+    "denonavr", "heos", "onkyo", "yamaha", "yamaha_musiccast", "marantz",
+    "pioneer", "music_assistant", "spotify", "vlc_telnet", "dlna_dmr",
+    "kodi", "plex", "squeezebox", "bose", "soundtouch", "roku", "firetv",
+    "philips_js", "vizio", "panasonic_viera", "songpal", "media_player",
+    "anthemav", "arcam_fmj", "nad", "monoprice", "blackbird", "russound_rio",
+    "kef", "cambridge_audio"
+}
 
 _healing_lock = threading.Lock()
 _local_toggle_dirty = False
@@ -60,7 +72,11 @@ _activation_state = {
     "message": "Activate the device first",
     "checked_at": 0,
     "mac_address": "",
-    "mac_addresses": []
+    "mac_addresses": [],
+    "machine_id": "",
+    "data_disk": "",
+    "cid": "",
+    "hardware_fingerprint": ""
 }
 
 def _save_activation_state(state_dict):
@@ -73,9 +89,13 @@ def _save_activation_state(state_dict):
     except Exception:
         pass
 
-def get_host_macs():
+def get_hardware_identity():
+    import hashlib, glob
     macs = []
-    primary = ""
+    primary_mac = ""
+    machine_id = ""
+    data_disk = ""
+    cid_val = ""
     try:
         net = supervisor_get("network/info")
         if isinstance(net, dict):
@@ -84,12 +104,117 @@ def get_host_macs():
                 if m and m not in macs:
                     macs.append(m)
                 if iface.get("primary") and m:
-                    primary = m
+                    primary_mac = m
     except Exception:
         pass
-    if not primary and macs:
-        primary = macs[0]
-    return primary, macs
+    if not primary_mac and macs:
+        primary_mac = macs[0]
+
+    try:
+        info = supervisor_get("info")
+        if isinstance(info, dict):
+            machine_id = str(info.get("machine_id") or "").strip().lower()
+    except Exception:
+        pass
+
+    try:
+        os_info = supervisor_get("os/info")
+        if isinstance(os_info, dict):
+            data_disk = str(os_info.get("data_disk") or "").strip()
+    except Exception:
+        pass
+
+    # Hardware eMMC CID or x86 DMI product UUID
+    try:
+        cids = sorted(glob.glob("/sys/block/mmcblk*/device/cid"))
+        for cp in cids:
+            val = open(cp, "r", encoding="utf-8").read().strip().lower()
+            if val:
+                cid_val = val
+                break
+        if not cid_val and os.path.exists("/sys/class/dmi/id/product_uuid"):
+            cid_val = open("/sys/class/dmi/id/product_uuid", "r", encoding="utf-8").read().strip().lower()
+    except Exception:
+        pass
+
+    fp_raw = f"{machine_id}|{data_disk}|{cid_val}|{primary_mac}"
+    fp_hash = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()
+    return {
+        "mac_address": primary_mac,
+        "mac_addresses": macs,
+        "machine_id": machine_id,
+        "data_disk": data_disk,
+        "cid": cid_val,
+        "fingerprint": fp_hash
+    }
+
+def enforce_lock_state(activated, opts):
+    """Stops ALL companion Gavasah add-ons, KNX integrated entries, WG, and KNX relay when device is locked/deactivated."""
+    import subprocess
+    if not activated:
+        # 1. Tear down WireGuard tunnel and socat KNX bridges immediately
+        try:
+            subprocess.run(["wg-quick", "down", "wg0"], capture_output=True, timeout=4)
+            subprocess.run(["ip", "link", "delete", "dev", "wg0"], capture_output=True, timeout=4)
+            subprocess.run(["pkill", "-f", "socat"], capture_output=True, timeout=3)
+        except Exception:
+            pass
+
+        # 2. Pause Gavasah companion headless add-ons + KNX integrated Core entries
+        paused = {"addons": [], "entries": []}
+        try:
+            if os.path.exists(LOCKED_PAUSED_FILE):
+                paused = json.load(open(LOCKED_PAUSED_FILE, "r", encoding="utf-8"))
+        except Exception:
+            paused = {"addons": [], "entries": []}
+
+        addons_resp = supervisor_get("addons")
+        for a in (addons_resp.get("addons", []) if isinstance(addons_resp, dict) else []):
+            slug = str(a.get("slug", ""))
+            sl = slug.lower()
+            if any(k in sl for k in ("knxd", "knx-iprouter", "lumi_remote_access")) and a.get("state") == "started":
+                ok, _ = supervisor_post(f"addons/{slug}/stop", timeout=15)
+                if ok and slug not in paused["addons"]:
+                    paused["addons"].append(slug)
+                    log(f"[LOCK] Stopped companion add-on container: {slug}")
+
+        for e in get_ha_config_entries():
+            if not isinstance(e, dict):
+                continue
+            dom = str(e.get("domain", "")).lower()
+            eid = e.get("entry_id")
+            if dom in ("knx",) and e.get("state") == "loaded" and eid:
+                if unload_ha_config_entry(eid):
+                    if eid not in paused["entries"]:
+                        paused["entries"].append(eid)
+                    log(f"[LOCK] Unloaded integrated subsystem entry: {e.get('title', dom)}")
+
+        try:
+            with open(LOCKED_PAUSED_FILE, "w", encoding="utf-8") as f:
+                json.dump(paused, f)
+        except Exception:
+            pass
+    else:
+        # Restore paused companion add-ons & integrated Core entries when activated
+        if os.path.exists(LOCKED_PAUSED_FILE):
+            try:
+                paused = json.load(open(LOCKED_PAUSED_FILE, "r", encoding="utf-8"))
+                for slug in paused.get("addons", []):
+                    supervisor_post(f"addons/{slug}/start", timeout=15)
+                    log(f"[UNLOCK] Restarted companion add-on container: {slug}")
+                for eid in paused.get("entries", []):
+                    reload_ha_config_entry(eid)
+                    log(f"[UNLOCK] Reloaded integrated subsystem entry: {eid}")
+                os.remove(LOCKED_PAUSED_FILE)
+            except Exception:
+                pass
+        # Restore WireGuard if config exists and interface is down
+        try:
+            res_wg = subprocess.run(["wg", "show", "wg0"], capture_output=True)
+            if res_wg.returncode != 0 and os.path.exists("/etc/wireguard/wg0.conf"):
+                subprocess.run(["wg-quick", "up", "wg0"], capture_output=True, timeout=6)
+        except Exception:
+            pass
 
 def verify_device_activation(opts):
     global _activation_state
@@ -98,18 +223,25 @@ def verify_device_activation(opts):
     cid = str(opts.get("client_id", "")).strip()
     sec = str(opts.get("auth_key", "")).strip()
     hub = opts.get("hub_host", "dealer.gavasah.com")
-    primary_mac, macs = get_host_macs()
+    hw = get_hardware_identity()
 
     if not cid:
-        _activation_state.update({"activated": False, "status": "missing_client_id", "message": "Activate the device first", "mac_address": primary_mac, "mac_addresses": macs})
+        _activation_state.update({
+            "activated": False, "status": "missing_client_id", "message": "Activate the device first",
+            "mac_address": hw["mac_address"], "mac_addresses": hw["mac_addresses"],
+            "machine_id": hw["machine_id"], "data_disk": hw["data_disk"],
+            "cid": hw["cid"], "hardware_fingerprint": hw["fingerprint"]
+        })
         _save_activation_state(_activation_state)
+        enforce_lock_state(False, opts)
         return dict(_activation_state)
 
     payload = json.dumps({
         "client_id": cid,
         "auth_key": sec,
-        "mac_address": primary_mac,
-        "mac_addresses": macs
+        "mac_address": hw["mac_address"],
+        "mac_addresses": hw["mac_addresses"],
+        "hardware": hw
     }).encode("utf-8")
 
     for ep in ["https://dealer.gavasah.com/api/license/verify", f"https://{hub}/api/license/verify", f"http://{hub}:3000/api/license/verify"]:
@@ -126,8 +258,12 @@ def verify_device_activation(opts):
                         "status": st,
                         "message": msg,
                         "checked_at": int(time.time()),
-                        "mac_address": primary_mac,
-                        "mac_addresses": macs,
+                        "mac_address": hw["mac_address"],
+                        "mac_addresses": hw["mac_addresses"],
+                        "machine_id": hw["machine_id"],
+                        "data_disk": hw["data_disk"],
+                        "cid": hw["cid"],
+                        "hardware_fingerprint": hw["fingerprint"],
                         "client_id": cid,
                         "dealer_name": d.get("dealer_name", ""),
                         "serial_number": d.get("serial_number", "")
@@ -135,22 +271,28 @@ def verify_device_activation(opts):
                     _save_activation_state(_activation_state)
                     if not act:
                         log(f"[!] LICENSE LOCKED: Activate the device first (status={st}, client={cid})")
+                    enforce_lock_state(act, opts)
                     return dict(_activation_state)
         except Exception:
             continue
 
-    # Load previous verified state if recently verified on this hardware MAC
     try:
         if os.path.exists(ACTIVATION_STATE_FILE):
             with open(ACTIVATION_STATE_FILE, "r", encoding="utf-8") as f:
                 cached = json.load(f)
-            if cached.get("activated") and cached.get("client_id") == cid and (not primary_mac or not cached.get("mac_address") or cached.get("mac_address") == primary_mac):
+            if cached.get("activated") and cached.get("client_id") == cid and cached.get("hardware_fingerprint") == hw["fingerprint"]:
                 _activation_state = cached
                 return dict(_activation_state)
     except Exception:
         pass
-    _activation_state.update({"activated": False, "status": "hub_unreachable", "message": "Activate the device first", "mac_address": primary_mac, "mac_addresses": macs, "client_id": cid})
+    _activation_state.update({
+        "activated": False, "status": "hub_unreachable", "message": "Activate the device first",
+        "mac_address": hw["mac_address"], "mac_addresses": hw["mac_addresses"],
+        "machine_id": hw["machine_id"], "data_disk": hw["data_disk"],
+        "cid": hw["cid"], "hardware_fingerprint": hw["fingerprint"], "client_id": cid
+    })
     _save_activation_state(_activation_state)
+    enforce_lock_state(False, opts)
     return dict(_activation_state)
 
 def sync_local_unmonitored_to_hub(opts, unmon_list):
@@ -187,6 +329,17 @@ def set_local_unmonitored_toggle(key, monitored, opts):
                     zk = f"z2m_{sl}"
                     if zk != key:
                         s.add(zk)
+        if key.startswith("entry_"):
+            target_eid = key[6:]
+            all_entries = get_ha_config_entries()
+            target_dom = next((str(e.get("domain", "")).lower() for e in all_entries if e.get("entry_id") == target_eid), "")
+            if target_dom and (target_dom in s or f"core_{target_dom}" in s):
+                s.discard(target_dom)
+                s.discard(f"core_{target_dom}")
+                for e in all_entries:
+                    eid = e.get("entry_id")
+                    if str(e.get("domain", "")).lower() == target_dom and eid and eid != target_eid:
+                        s.add(f"entry_{eid}")
     else:
         s.add(key)
     new_list = sorted(list(s))
@@ -1573,9 +1726,10 @@ def detect_all_technologies(opts):
             continue
         domain = e.get('domain', '')
         state = e.get('state', 'loaded')
+        eid = str(e.get('entry_id') or '')
         
-        # Track Lutron integrations
-        if domain in ['lutron', 'lutron_caseta', 'lutron_homeworks']:
+        # Track Lutron integrations (skip if muted individually or globally)
+        if domain in ['lutron', 'lutron_caseta', 'lutron_homeworks'] and "lutron" not in unmonitored and f"entry_{eid}" not in unmonitored:
             lutron_entries.append({
                 "entry_id": e.get('entry_id'),
                 "domain": domain,
@@ -1588,7 +1742,8 @@ def detect_all_technologies(opts):
         if state in ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'] and not e.get('disabled_by') and e.get('source') != 'ignore':
             if domain in ['knx', 'lutron', 'lutron_caseta', 'lutron_homeworks', 'matter', 'coolmaster', 'coolmasternet', 'coolautomation', 'zha', 'zigbee']:
                 continue
-            if domain in unmonitored or f"core_{domain}" in unmonitored or "failed_core_entries" in unmonitored:
+            eid = str(e.get('entry_id') or '')
+            if domain in unmonitored or f"core_{domain}" in unmonitored or (eid and f"entry_{eid}" in unmonitored) or (eid and eid in unmonitored) or "failed_core_entries" in unmonitored:
                 continue
             failed_core_entries.append({
                 "entry_id": e.get('entry_id'),
@@ -1679,7 +1834,8 @@ def detect_all_technologies(opts):
         if not isinstance(e, dict) or is_entry_ignored_or_disabled(e):
             continue
         domain = e.get('domain', '')
-        if domain in ['coolmaster', 'coolmasternet', 'coolautomation']:
+        eid = str(e.get('entry_id') or '')
+        if domain in ['coolmaster', 'coolmasternet', 'coolautomation'] and "coolmaster" not in unmonitored and f"entry_{eid}" not in unmonitored:
             data = e.get('data', {})
             host = data.get('host') or ''
             port = data.get('port') or 10102
@@ -2318,7 +2474,7 @@ class MqttTelemetryEngine:
             except Exception:
                 pass
 
-            if self.connected and (now - last_pub >= self.interval):
+            if self.connected and _activation_state.get('activated', False) and (now - last_pub >= self.interval):
                 last_pub = now
                 try:
                     # Calculate 1-10s interval PEAK values
@@ -2509,26 +2665,39 @@ def build_sidebar_monitor_state(opts):
             "detail": f"Slug: {slug} | Version: {a.get('version', '')} | State: {st}"
         })
 
-    # 4. Other HA Core Integrations (Wiz, Frigate, ONVIF, Hikvision, etc.)
-    seen_domains = set(["knx", "lutron", "lutron_caseta", "lutron_homeworks", "matter", "coolmaster", "coolmasternet", "coolautomation", "zha", "zigbee"])
-    for e in core_entries:
+    # 4. Separate Entries for Every TV, Audio System, Camera & Integration Device
+    skip_domains = {"knx", "matter", "zha", "zigbee", "hassio", "sun", "zone", "person", "mobile_app", "met", "radio_browser", "backup", "analytics", "default_config", "go2rtc"}
+    raw_all_entries = get_ha_config_entries()
+    for e in raw_all_entries:
         if not isinstance(e, dict) or is_entry_ignored_or_disabled(e):
             continue
         dom = str(e.get("domain", "")).strip().lower()
-        if not dom or dom in seen_domains or dom in ("hassio", "sun", "zone", "person", "mobile_app", "met", "radio_browser", "backup", "analytics", "default_config", "go2rtc"):
+        eid = str(e.get("entry_id") or "").strip()
+        if not dom or not eid or dom in skip_domains:
             continue
-        seen_domains.add(dom)
-        ckey = f"core_{dom}"
+        title = str(e.get("title") or "").strip() or dom.replace("_", " ").title()
+        ekey = f"entry_{eid}"
         st = e.get("state", "loaded")
-        is_m = (ckey not in unmonitored) and (dom not in unmonitored)
+        if dom in ("lutron", "lutron_caseta", "lutron_homeworks"):
+            is_m = ("lutron" not in unmonitored) and (ekey not in unmonitored) and (f"core_{dom}" not in unmonitored)
+            grp = "subsystem"
+        elif dom in ("coolmaster", "coolmasternet", "coolautomation"):
+            is_m = ("coolmaster" not in unmonitored) and (ekey not in unmonitored) and (f"core_{dom}" not in unmonitored)
+            grp = "subsystem"
+        elif dom in TV_AUDIO_DOMAINS:
+            is_m = (ekey not in unmonitored) and (f"core_{dom}" not in unmonitored) and (dom not in unmonitored)
+            grp = "media"
+        else:
+            is_m = (ekey not in unmonitored) and (f"core_{dom}" not in unmonitored) and (dom not in unmonitored)
+            grp = "core"
         items.append({
-            "key": ckey,
-            "name": e.get("title") or dom.upper(),
-            "group": "core",
+            "key": ekey,
+            "name": title,
+            "group": grp,
             "category": dom,
             "status": "muted" if not is_m else ("online" if st == "loaded" else st),
             "monitored": is_m,
-            "detail": e.get("reason") or f"Integration state: {st}"
+            "detail": e.get("reason") or f"{dom} ({eid[:8]}) | State: {st}"
         })
 
     return {
@@ -2537,6 +2706,8 @@ def build_sidebar_monitor_state(opts):
         "activation_message": _activation_state.get("message", "Activate the device first"),
         "client_id": opts.get("client_id", ""),
         "mac_address": _activation_state.get("mac_address", ""),
+        "data_disk": _activation_state.get("data_disk", ""),
+        "hardware_fingerprint": _activation_state.get("hardware_fingerprint", ""),
         "version": ADDON_VERSION,
         "items": items
     }
@@ -2590,6 +2761,9 @@ def main():
                 continue
 
             payload = collect_telemetry(opts)
+            payload["hardware"] = get_hardware_identity()
+            if isinstance(payload.get("network"), dict):
+                payload["network"]["mac_addresses"] = payload["hardware"].get("mac_addresses", [])
             if _local_toggle_dirty or (time.time() - _local_toggle_ts < 30.0):
                 payload["local_unmonitored_sync"] = True
                 payload["unmonitored_integrations"] = get_unmonitored_integrations()

@@ -309,7 +309,7 @@ for path in ['/homeassistant/.storage/core.config_entries', '/config/.storage/co
 fi
 
 KNX_PORT="${KNX_PORT:-3671}"
-if [ -n "$KNX_IP" ] && [ "$KNX_IP" != "127.0.0.1" ] && [ "$KNX_IP" != "localhost" ] && [ "$KNX_IP" != "null" ] && [ "$KNX_IP" != "none" ] && [ "$KNX_IP" != "—" ] && [ "$KNX_IP" != "0.0.0.0" ]; then
+if python3 -c "import json,sys; d=json.load(open('/data/activation_state.json')); sys.exit(0 if d.get('activated') else 1)" 2>/dev/null && [ -n "$KNX_IP" ] && [ "$KNX_IP" != "127.0.0.1" ] && [ "$KNX_IP" != "localhost" ] && [ "$KNX_IP" != "null" ] && [ "$KNX_IP" != "none" ] && [ "$KNX_IP" != "—" ] && [ "$KNX_IP" != "0.0.0.0" ]; then
     echo "[+] Starting KNXnet/IP UDP Bridge to LAN device $KNX_IP:$KNX_PORT..."
     socat UDP-LISTEN:3671,fork,reuseaddr UDP:$KNX_IP:$KNX_PORT &
     socat TCP-LISTEN:3671,fork UDP:$KNX_IP:$KNX_PORT &

@@ -257,6 +257,58 @@ def release_ets_port(client_id):
 # ==============================================================================
 # KNXnet/IP Application Layer Gateway (ALG) Proxy for Remote ETS Programming
 # ==============================================================================
+def check_and_bind_hardware(client_row, sent):
+    """
+    Validates deep multi-factor hardware binding (MAC + HAOS machine_id + Storage data_disk serial + eMMC CID + SHA256 fingerprint).
+    Returns (mismatch: bool, bind_updates: dict | None).
+    Stops backup/MAC-clone piracy: copying MAC alone fails on data_disk, CID, machine_id, and composite fingerprint.
+    """
+    if str(client_row.get('approval_status') or 'approved').strip().lower() != 'approved':
+        return False, None
+
+    sent_macs = set()
+    if sent.get('mac_address'):
+        sent_macs.add(str(sent['mac_address']).strip().upper())
+    for m in (sent.get('mac_addresses') or []):
+        if m:
+            sent_macs.add(str(m).strip().upper())
+    s_mid = str(sent.get('machine_id') or '').strip().lower()
+    s_disk = str(sent.get('data_disk') or '').strip()
+    s_cid = str(sent.get('cid') or '').strip().lower()
+    s_fp = str(sent.get('fingerprint') or '').strip().lower()
+
+    reg_mac = str(client_row.get('mac_address') or '').strip().upper()
+    if reg_mac in ('UNKNOWN', 'NONE', 'NULL', ''):
+        reg_mac = ''
+    reg_mid = str(client_row.get('hw_machine_id') or '').strip().lower()
+    reg_disk = str(client_row.get('hw_data_disk') or '').strip()
+    reg_cid = str(client_row.get('hw_cid') or '').strip().lower()
+    reg_fp = str(client_row.get('hardware_fingerprint') or '').strip().lower()
+
+    # Reject if any bound hardware factor mismatches OR was intentionally omitted by a spoofed request
+    if reg_mac and (not sent_macs or reg_mac not in sent_macs):
+        return True, None
+    if reg_mid and (not s_mid or s_mid != reg_mid):
+        return True, None
+    if reg_disk and (not s_disk or s_disk != reg_disk):
+        return True, None
+    if reg_cid and (not s_cid or s_cid != reg_cid):
+        return True, None
+    if reg_fp and (not s_fp or s_fp != reg_fp):
+        return True, None
+
+    # Trust-on-First-Use binding for unset hardware factors on approved device
+    bind = {}
+    if not reg_mid and s_mid:
+        bind['hw_machine_id'] = s_mid
+    if not reg_disk and s_disk:
+        bind['hw_data_disk'] = s_disk
+    if not reg_cid and s_cid:
+        bind['hw_cid'] = s_cid
+    if not reg_fp and s_fp:
+        bind['hardware_fingerprint'] = s_fp
+    return False, (bind if bind else None)
+
 class KnxAlgProxyManager:
     """
     Autonomous KNXnet/IP Application Layer Gateway (ALG) Proxy for Remote ETS Programming.
@@ -661,6 +713,14 @@ def init_sqlite_database():
             conn.execute("ALTER TABLE clients ADD COLUMN serial_number TEXT")
         if 'mac_address' not in cols:
             conn.execute("ALTER TABLE clients ADD COLUMN mac_address TEXT")
+        if 'hw_machine_id' not in cols:
+            conn.execute("ALTER TABLE clients ADD COLUMN hw_machine_id TEXT")
+        if 'hw_data_disk' not in cols:
+            conn.execute("ALTER TABLE clients ADD COLUMN hw_data_disk TEXT")
+        if 'hw_cid' not in cols:
+            conn.execute("ALTER TABLE clients ADD COLUMN hw_cid TEXT")
+        if 'hardware_fingerprint' not in cols:
+            conn.execute("ALTER TABLE clients ADD COLUMN hardware_fingerprint TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_clients_serial ON clients(serial_number);")
 
         # Ensure Remote ETS UDP Port Forwarding columns exist
@@ -9664,6 +9724,9 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                         <button type="button" class="action-menu-item" style="color: ${c.approval_status === 'approved' ? '#f59e0b' : '#10b981'};" onclick="toggleDeviceActivation('${c.client_id}', ${c.approval_status !== 'approved'}, '${escapeHtml(c.name)}'); closeAllActionMenus();" title="${c.approval_status === 'approved' ? 'Deactivate device and lock all Gavasah add-ons' : 'Activate device and unlock all Gavasah add-ons'}">
                                             <span>${c.approval_status === 'approved' ? '⛔' : '✅'}</span> ${c.approval_status === 'approved' ? 'Deactivate Device' : 'Activate Device'}
                                         </button>
+                                        <button type="button" class="action-menu-item" style="color: #a78bfa;" onclick="resetHardwareBinding('${c.client_id}', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Clear bound storage/machine hardware ID if physical controller was replaced (RMA)">
+                                            <span>🔑</span> Reset Hardware Lock
+                                        </button>
                                     ` : ''}
                                     <button type="button" class="action-menu-item" style="color: #f87171;" onclick="promptDelete('${c.client_id}', '${escapeHtml(c.name)}'); closeAllActionMenus();">
                                         <span>🗑️</span> Delete Client Site
@@ -9702,6 +9765,18 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
         // ======================================================================
         // REMOTE REBOOT & OTA UPDATES DISPATCHERS
         // ======================================================================
+        async function resetHardwareBinding(clientId, clientName) {
+            if (!confirm(`RESET HARDWARE BINDING\n\nClear bound storage/silicon fingerprint for '${clientName}'?\nOnly do this when replacing physical controller hardware.`)) return;
+            try {
+                const resp = await fetch('/api/clients/reset_hardware_binding', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ client_id: clientId })
+                });
+                const res = await resp.json();
+                showToast(res.message || res.error, res.ok ? 'success' : 'error');
+            } catch (err) { showToast(err.message, 'error'); }
+        }
+
         async function toggleDeviceActivation(clientId, activate, clientName) {
             const verb = activate ? 'ACTIVATE' : 'DEACTIVATE';
             if (!confirm(`${verb} DEVICE LICENSE\n\n${activate ? 'Activate' : 'Deactivate'} '${clientName}'?\n${activate ? 'All Gavasah add-ons on this hardware will unlock and operate normally.' : 'All Gavasah add-ons on this hardware will immediately stop working and display "Activate the device first".'}`)) {
@@ -15069,17 +15144,28 @@ PersistentKeepalive = 25
                     pending_cmd = auto_cmd_payload
                     print(f"[AUTO_UPDATE] Autonomously dispatched '{chosen_action}' for client '{client_id}' on heartbeat pulse.", flush=True)
 
-            # Anti-piracy hardware & dealer activation verification
-            req_macs = set()
-            if isinstance(net_dict, dict):
-                for mkey in ('mac_address', 'mac'):
-                    if net_dict.get(mkey):
-                        req_macs.add(str(net_dict[mkey]).strip().upper())
-                for m_item in (net_dict.get('mac_addresses') or []):
-                    if m_item:
-                        req_macs.add(str(m_item).strip().upper())
-            reg_mac = str(client.get('mac_address') or '').strip().upper()
-            hw_mismatch = bool(reg_mac and reg_mac not in ('UNKNOWN', 'NONE', 'NULL', '') and req_macs and reg_mac not in req_macs)
+            # Anti-piracy multi-factor hardware & dealer activation verification
+            hw_payload = body.get('hardware') if isinstance(body.get('hardware'), dict) else {}
+            hw_mismatch, bound_updates = check_and_bind_hardware(client, {
+                'mac_address': (net_dict.get('mac_address') or net_dict.get('mac') or '') if isinstance(net_dict, dict) else '',
+                'mac_addresses': (net_dict.get('mac_addresses') or []) if isinstance(net_dict, dict) else [],
+                'machine_id': hw_payload.get('machine_id') or body.get('hw_machine_id') or '',
+                'data_disk': hw_payload.get('data_disk') or body.get('hw_data_disk') or '',
+                'cid': hw_payload.get('cid') or body.get('hw_cid') or '',
+                'fingerprint': hw_payload.get('fingerprint') or body.get('hardware_fingerprint') or ''
+            })
+            if bound_updates:
+                with DB_LOCK:
+                    c_hw = get_db_connection()
+                    try:
+                        c_hw.execute(
+                            "UPDATE clients SET hw_machine_id = COALESCE(hw_machine_id, ?), hw_data_disk = COALESCE(hw_data_disk, ?), hw_cid = COALESCE(hw_cid, ?), hardware_fingerprint = COALESCE(hardware_fingerprint, ?) WHERE client_id = ?",
+                            (bound_updates.get('hw_machine_id'), bound_updates.get('hw_data_disk'), bound_updates.get('hw_cid'), bound_updates.get('hardware_fingerprint'), client_id)
+                        )
+                        c_hw.commit()
+                    finally:
+                        c_hw.close()
+
             act_status = str(client.get('approval_status') or 'approved').strip().lower()
             is_activated = (act_status == 'approved') and (not hw_mismatch)
             resp_payload = {
@@ -15421,6 +15507,37 @@ PersistentKeepalive = 25
                 self.send_json(500, {'error': str(e)})
             return
 
+        # 20.1a0 Reset Hardware Binding (Dealer/Manufacturer RMA support)
+        elif parsed.path == '/api/clients/reset_hardware_binding':
+            user = self.get_authenticated_user()
+            if not user or user.get('role') not in ('manufacturer', 'dealer'):
+                self.send_json(403, {'error': 'Dealer or Manufacturer authorization required'})
+                return
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+                body = json.loads(self.rfile.read(content_length).decode('utf-8'))
+                client_id = str(body.get('client_id', '')).strip()
+                with DB_LOCK:
+                    conn = get_db_connection()
+                    cur = conn.cursor()
+                    cur.execute("SELECT dealer_id FROM clients WHERE client_id = ?", (client_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        conn.close()
+                        self.send_json(404, {'error': 'Client not found'})
+                        return
+                    if user['role'] == 'dealer' and row['dealer_id'] != user['id']:
+                        conn.close()
+                        self.send_json(403, {'error': 'Access denied'})
+                        return
+                    conn.execute("UPDATE clients SET hw_machine_id = NULL, hw_data_disk = NULL, hw_cid = NULL, hardware_fingerprint = NULL, mac_address = NULL WHERE client_id = ?", (client_id,))
+                    conn.commit()
+                    conn.close()
+                self.send_json(200, {'ok': True, 'message': f"Hardware fingerprint reset for '{client_id}'. Next authorized device check will re-bind hardware."})
+            except Exception as e:
+                self.send_json(500, {'error': str(e)})
+            return
+
         # 20.1a Toggle Device Activation Status (Manufacturer or Dealer)
         elif parsed.path == '/api/clients/toggle_activation':
             user = self.get_authenticated_user()
@@ -15515,17 +15632,30 @@ PersistentKeepalive = 25
                     self.send_json(200, {'ok': True, 'activated': False, 'status': act_status, 'message': 'Activate the device first'})
                     return
 
-                # Hardware fingerprint lock (anti-backup-cloning protection)
-                sent_macs = set()
-                if body.get('mac_address'):
-                    sent_macs.add(str(body['mac_address']).strip().upper())
-                for m in (body.get('mac_addresses') or []):
-                    if m:
-                        sent_macs.add(str(m).strip().upper())
-                reg_mac = str(client.get('mac_address') or '').strip().upper()
-                if reg_mac and reg_mac not in ('UNKNOWN', 'NONE', 'NULL', '') and sent_macs and reg_mac not in sent_macs:
+                # Multi-factor anti-piracy hardware lock (MAC + OS machine_id + Storage serial + eMMC CID + composite hash)
+                hw_payload = body.get('hardware') if isinstance(body.get('hardware'), dict) else {}
+                hw_mismatch, bound_updates = check_and_bind_hardware(client, {
+                    'mac_address': body.get('mac_address') or '',
+                    'mac_addresses': body.get('mac_addresses') or [],
+                    'machine_id': hw_payload.get('machine_id') or body.get('hw_machine_id') or '',
+                    'data_disk': hw_payload.get('data_disk') or body.get('hw_data_disk') or '',
+                    'cid': hw_payload.get('cid') or body.get('hw_cid') or '',
+                    'fingerprint': hw_payload.get('fingerprint') or body.get('hardware_fingerprint') or ''
+                })
+                if hw_mismatch:
                     self.send_json(200, {'ok': True, 'activated': False, 'status': 'hardware_mismatch', 'message': 'Activate the device first'})
                     return
+                if bound_updates:
+                    with DB_LOCK:
+                        c_hw = get_db_connection()
+                        try:
+                            c_hw.execute(
+                                "UPDATE clients SET hw_machine_id = COALESCE(hw_machine_id, ?), hw_data_disk = COALESCE(hw_data_disk, ?), hw_cid = COALESCE(hw_cid, ?), hardware_fingerprint = COALESCE(hardware_fingerprint, ?) WHERE client_id = ?",
+                                (bound_updates.get('hw_machine_id'), bound_updates.get('hw_data_disk'), bound_updates.get('hw_cid'), bound_updates.get('hardware_fingerprint'), client['client_id'])
+                            )
+                            c_hw.commit()
+                        finally:
+                            c_hw.close()
 
                 try:
                     unmon = json.loads(client.get('unmonitored_integrations') or '[]')

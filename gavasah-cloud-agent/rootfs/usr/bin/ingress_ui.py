@@ -206,6 +206,8 @@ async function loadStatus() {
             <div><b>Client ID:</b> ${esc(data.client_id || 'Unknown')}</div>
             <div><b>License Status:</b> ${esc(data.activation_status || 'unactivated')}</div>
             <div><b>Hardware MAC:</b> ${esc(data.mac_address || 'Unknown')}</div>
+            <div><b>Storage Disk ID:</b> ${esc(data.data_disk || 'Unknown')}</div>
+            <div><b>Hardware Fingerprint:</b> ${esc((data.hardware_fingerprint || '').slice(0, 24) || 'Unknown')}</div>
           </div>
           <button class="btn" onclick="reverifyLicense()">Re-check Activation</button>
         </div>`;
@@ -215,6 +217,7 @@ async function loadStatus() {
     const items = data.items || [];
     const z2mItems = items.filter(i => i.group === 'zigbee');
     const subsysItems = items.filter(i => i.group === 'subsystem');
+    const mediaItems = items.filter(i => i.group === 'media');
     const addonItems = items.filter(i => i.group === 'addon');
     const coreItems = items.filter(i => i.group === 'core');
 
@@ -222,7 +225,7 @@ async function loadStatus() {
       <div class="header">
         <div class="brand">
           <h1>🛡️ Gavasah Cloud Local Monitor <span class="tag">v${esc(data.version)}</span></h1>
-          <p>Client: <b>${esc(data.client_id)}</b> &bull; Toggle off any add-on or subsystem to mute local error checks, alerts &amp; auto-healing.</p>
+          <p>Client: <b>${esc(data.client_id)}</b> &bull; Toggle off any TV, audio zone, add-on, Z2M instance, or subsystem to mute local error checks, alerts &amp; auto-healing.</p>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
           <span class="pill pill-ok">DEVICE ACTIVATED</span>
@@ -230,9 +233,10 @@ async function loadStatus() {
         </div>
       </div>
       ${renderSection('Zigbee2MQTT Instances & Zigbee', z2mItems)}
-      ${renderSection('Core Automation Subsystems', subsysItems)}
+      ${renderSection('Automation Subsystems (KNX, Matter, Lutron, HVAC)', subsysItems)}
+      ${renderSection('TVs, Audio & Media Systems (Per-Device Mute)', mediaItems)}
       ${renderSection('Installed Add-ons', addonItems)}
-      ${renderSection('Home Assistant Integrations', coreItems)}
+      ${renderSection('Other Integrations & Devices', coreItems)}
     `;
   } catch (e) {
     document.getElementById('app').innerHTML = `<div class="lock-screen"><h2>Connection Error</h2><p>${esc(e.message)}</p></div>`;

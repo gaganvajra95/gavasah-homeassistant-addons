@@ -5,6 +5,15 @@ All notable changes to the **Gavasah Cloud Agent** Home Assistant Add-on will be
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-11-29
+
+### Added
+- **Per-Device TV & Audio Sidebar Listing**: Every TV, audio zone, speaker, and HA integration config entry is displayed separately (`entry_<id>`) so individual devices can be muted without disabling sibling devices.
+- **Multi-Factor Silicon & Storage Hardware Lock**: Binds activation to HAOS host `machine_id`, storage drive silicon serial (`data_disk`), eMMC CID / DMI UUID, and MAC address so MAC cloning or HA backup restores cannot bypass activation.
+- **Full Lockout on Deactivation**: When deactivated or unauthorized, halts WireGuard, KNX bridges/integrated entries, companion add-ons, MQTT telemetry, and AutoSSH tunnels.
+
+---
+
 ## [1.4.1] - 2026-11-29
 
 ### Fixed
