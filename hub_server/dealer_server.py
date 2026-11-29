@@ -2013,11 +2013,12 @@ HTML_PAGE = """<!DOCTYPE html>
                 overflow: hidden !important;
                 background: transparent !important;
             }
-            .sidebar, .topbar, .toast-container, .modal-backdrop,
-            .tab-pane:not(#tab-knx-init), #tab-knx-init > *:not(#printable-factory-label-area) {
+            body > *:not(.app-shell), .app-shell > *:not(.main-content),
+            .main-content > *:not(.content-area), .content-area > *:not(#printable-factory-label-area),
+            .sidebar, .topbar, .toast-container, .modal-backdrop {
                 display: none !important;
             }
-            .app-shell, .main-content, .content-area, #tab-knx-init {
+            .app-shell, .main-content, .content-area {
                 display: block !important;
                 margin: 0 !important;
                 padding: 0 !important;
