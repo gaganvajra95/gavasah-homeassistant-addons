@@ -3404,14 +3404,15 @@ HTML_PAGE = """<!DOCTYPE html>
             background: #0d1424;
         }
 
-        /* Reduced Client Site Column Width by 20% in Client Fleet */
+        /* Client Site & Hardware Column Width in Client Fleet */
         #tab-fleet .table-wrap th:first-child,
         #tab-fleet .table-wrap td:first-child {
-            width: 210px !important;
-            max-width: 220px !important;
-            min-width: 190px !important;
+            width: 280px !important;
+            max-width: 300px !important;
+            min-width: 270px !important;
             box-sizing: border-box;
             padding: 10px 14px !important;
+            overflow: hidden !important;
         }
 
         .site-name-text {
@@ -9051,24 +9052,24 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                             <div class="site-slug-text">
                                 <a href="https://${escapeHtml(c.domain)}" target="_blank" class="site-domain-link" title="Open Remote GUI: ${escapeHtml(c.domain)}">${escapeHtml(c.domain)} ↗</a>
                             </div>
-                            <div style="margin-top: 5px; display: flex; flex-direction: column; gap: 4px;">
+                            <div style="margin-top: 5px; display: flex; flex-direction: column; gap: 3px;">
                                 <div style="font-size: 11px; font-family: 'JetBrains Mono', monospace; font-weight: 700; color: #38bdf8; display: flex; align-items: center; gap: 6px;">
                                     <span style="background: rgba(0, 240, 255, 0.12); color: #00f0ff; border: 1px solid rgba(0, 240, 255, 0.3); border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 800; letter-spacing: 0.5px;">🏷️ SN</span>
                                     <span style="letter-spacing: 0.5px;">${escapeHtml(c.serial_number || 'Awaiting SN')}</span>
                                 </div>
-                                <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 1px;">
-                                    <span style="display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-family: 'JetBrains Mono', monospace; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.1); padding: 2px 7px; border-radius: 4px; color: #94a3b8; white-space: nowrap;" title="Gateway Local LAN IP">
+                                <div style="display: flex; align-items: center; gap: 6px; margin-top: 1px;">
+                                    <span style="display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-family: 'JetBrains Mono', monospace; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.1); padding: 1px 6px; border-radius: 4px; color: #94a3b8; white-space: nowrap;" title="Gateway Local LAN IP">
                                         <span>🌐</span>
                                         <span style="color: #f1f5f9; font-weight: 600;">${escapeHtml((c.network && (c.network.local_ipv4 || c.network.ip)) || (c.system && c.system.ip) || c.knx_ip || '192.168.1.111')}</span>
                                     </span>
-                                    <span style="display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-family: 'JetBrains Mono', monospace; background: rgba(192, 132, 252, 0.08); border: 1px solid rgba(192, 132, 252, 0.28); padding: 2px 7px; border-radius: 4px; color: #c084fc; white-space: nowrap;" title="Hardware NIC MAC Address">
+                                    <span style="display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-family: 'JetBrains Mono', monospace; background: rgba(192, 132, 252, 0.08); border: 1px solid rgba(192, 132, 252, 0.28); padding: 1px 6px; border-radius: 4px; color: #c084fc; white-space: nowrap;" title="Hardware NIC MAC Address">
                                         <span style="color: #a855f7; font-weight: 700;">MAC:</span>
                                         <span style="font-weight: 600; letter-spacing: 0.5px;">${escapeHtml(c.mac_address || (c.network && (c.network.mac_address || c.network.mac)) || '4E:5B:1C:0E:EF:8D')}</span>
                                     </span>
                                 </div>
-                            </div>
-                            <div style="font-size: 10px; color: ${onb.hasOnboarded ? '#64748b' : '#d97706'}; margin-top: 4px; white-space: nowrap;" title="${escapeHtml(onb.tooltip)}">
-                                ${onb.hasOnboarded ? `📅 Onboarded: ${escapeHtml(onb.fullText)}` : `⏳ Provisioned &bull; Awaiting initial contact`}
+                                <div style="font-size: 10px; color: ${onb.hasOnboarded ? '#64748b' : '#d97706'}; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 250px;" title="${escapeHtml(onb.tooltip)}">
+                                    ${onb.hasOnboarded ? `📅 Onboarded: ${escapeHtml(onb.fullText)}` : `⏳ Provisioned &bull; Awaiting initial contact`}
+                                </div>
                             </div>
                         </td>
                         <!-- Column 2: Pure Heartbeat Watchdog Status -->
@@ -9081,16 +9082,17 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                 const warnHuman = formatIntervalHuman(warnLimit);
                                 const offHuman = formatIntervalHuman(offLimit);
 
-                                if (c.approval_status === 'rejected') {
-                                    const reason = c.rejection_reason || 'Registration declined by Manufacturer HQ';
+                                if (c.approval_status === 'rejected' || c.approval_status === 'deactivated') {
+                                    const isDeact = c.approval_status === 'deactivated';
+                                    const reason = isDeact ? 'Deactivated by Dealer / Manufacturer' : (c.rejection_reason || 'Registration declined by Manufacturer HQ');
                                     return `
-                                        <div class="heartbeat-status-wrap" title="Registration declined by Manufacturer HQ • Reason: ${escapeHtml(reason)}">
+                                        <div class="heartbeat-status-wrap" title="${escapeHtml(reason)}">
                                             <span class="heartbeat-pill-badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border-color: rgba(239, 68, 68, 0.4);">
                                                 <span class="hb-ball" style="background: #ef4444; box-shadow: 0 0 6px #ef4444;"></span>
-                                                <span>REJECTED</span>
+                                                <span>${isDeact ? 'DEACTIVATED' : 'REJECTED'}</span>
                                             </span>
                                             <div class="hb-timing-sub" style="color: #f87171; font-weight: 600; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(reason)}">${escapeHtml(reason)}</div>
-                                            <div class="hb-timestamp-sub" style="color: #64748b; font-size: 10px;">🔒 Access Revoked</div>
+                                            <div class="hb-timestamp-sub" style="color: #64748b; font-size: 10px;">🔒 Add-ons Locked</div>
                                         </div>
                                     `;
                                 } else if (c.approval_status === 'pending') {
@@ -9225,16 +9227,17 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                 const isHealingActive = activeHealing.length > 0;
                                 const isHealingExhausted = exhaustedHealing.length > 0;
 
-                                if (c.approval_status === 'rejected') {
-                                    const reason = c.rejection_reason || 'Registration declined';
+                                if (c.approval_status === 'rejected' || c.approval_status === 'deactivated') {
+                                    const isDeact = c.approval_status === 'deactivated';
+                                    const reason = isDeact ? 'Device deactivated' : (c.rejection_reason || 'Registration declined');
                                     return `
-                                        <div class="heartbeat-status-wrap" title="Client registration rejected • Subsystems locked • Reason: ${escapeHtml(reason)}">
+                                        <div class="heartbeat-status-wrap" title="Device locked • Add-ons halted • ${escapeHtml(reason)}">
                                             <span class="heartbeat-pill-badge" style="background: rgba(239, 68, 68, 0.12); color: #f87171; border-color: rgba(239, 68, 68, 0.35);">
                                                 <span class="hb-ball" style="background: #ef4444;"></span>
-                                                <span>DECLINED</span>
+                                                <span>${isDeact ? 'DEACTIVATED' : 'DECLINED'}</span>
                                             </span>
                                             <div class="hb-timing-sub" style="color: #f87171; font-size: 11px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(reason)}">${escapeHtml(reason)}</div>
-                                            <div class="hb-timestamp-sub" style="color: #64748b; font-size: 10px;">Telemetry Disabled</div>
+                                            <div class="hb-timestamp-sub" style="color: #64748b; font-size: 10px;">Add-ons Disabled</div>
                                         </div>
                                     `;
                                 } else if (c.approval_status === 'pending' || isPending) {
@@ -9657,6 +9660,11 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                     <button type="button" class="action-menu-item" style="color: #34d399;" onclick="resetClientAlertCounter('${c.client_id}', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Reset notification recovery cycles to 0 and re-enable alert dispatches">
                                         <span>🔔</span> Reset Alert Notifications
                                     </button>
+                                    ${currentUser.role !== 'integrator' ? `
+                                        <button type="button" class="action-menu-item" style="color: ${c.approval_status === 'approved' ? '#f59e0b' : '#10b981'};" onclick="toggleDeviceActivation('${c.client_id}', ${c.approval_status !== 'approved'}, '${escapeHtml(c.name)}'); closeAllActionMenus();" title="${c.approval_status === 'approved' ? 'Deactivate device and lock all Gavasah add-ons' : 'Activate device and unlock all Gavasah add-ons'}">
+                                            <span>${c.approval_status === 'approved' ? '⛔' : '✅'}</span> ${c.approval_status === 'approved' ? 'Deactivate Device' : 'Activate Device'}
+                                        </button>
+                                    ` : ''}
                                     <button type="button" class="action-menu-item" style="color: #f87171;" onclick="promptDelete('${c.client_id}', '${escapeHtml(c.name)}'); closeAllActionMenus();">
                                         <span>🗑️</span> Delete Client Site
                                     </button>
@@ -9694,6 +9702,29 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
         // ======================================================================
         // REMOTE REBOOT & OTA UPDATES DISPATCHERS
         // ======================================================================
+        async function toggleDeviceActivation(clientId, activate, clientName) {
+            const verb = activate ? 'ACTIVATE' : 'DEACTIVATE';
+            if (!confirm(`${verb} DEVICE LICENSE\n\n${activate ? 'Activate' : 'Deactivate'} '${clientName}'?\n${activate ? 'All Gavasah add-ons on this hardware will unlock and operate normally.' : 'All Gavasah add-ons on this hardware will immediately stop working and display "Activate the device first".'}`)) {
+                return;
+            }
+            try {
+                const resp = await fetch('/api/clients/toggle_activation', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ client_id: clientId, activated: Boolean(activate) })
+                });
+                const res = await resp.json();
+                if (res.ok) {
+                    showToast(res.message || `Device ${activate ? 'activated' : 'deactivated'}`, 'success');
+                    await refreshData();
+                } else {
+                    showToast(res.error || 'Failed to update device activation status', 'error');
+                }
+            } catch (err) {
+                showToast(`Activation toggle error: ${err.message}`, 'error');
+            }
+        }
+
         async function triggerClientReboot(clientId, clientName) {
             if (!confirm(`⚠️ CONFIRM GATEWAY REBOOT\n\nAre you sure you want to remotely reboot Gavasah Gateway '${clientName}'?\n\nThe controller hardware will perform a safe host reboot and reconnect within 60-90 seconds.`)) {
                 return;
@@ -12208,8 +12239,10 @@ class DealerPortalHandler(http.server.BaseHTTPRequestHandler):
 
             if domain.endswith('.gavasah.com'):
                 slug = domain[:-len('.gavasah.com')]
+                slug_aliases = {'vaju-vja-house': 'vajju-vja-house', 'vaju': 'vajju-vja-house', 'vajju': 'vajju-vja-house'}
+                resolved_slug = slug_aliases.get(slug, slug)
                 c_data = load_clients_state()
-                if slug in c_data or any(c.get('domain') == domain for c in c_data.values()):
+                if slug in c_data or resolved_slug in c_data or any(c.get('domain') == domain or c.get('domain') == f'{resolved_slug}.gavasah.com' for c in c_data.values()):
                     self.send_response(200)
                     self.end_headers()
                     return
@@ -14807,7 +14840,7 @@ PersistentKeepalive = 25
 
             if not row:
                 print(f"[HB_NOT_FOUND_404] client_id='{client_id}', payload_keys={list(body.keys())}", flush=True)
-                self.send_json(404, {'error': 'Client not registered'})
+                self.send_json(404, {'error': 'Client not registered', 'activated': False, 'status': 'deleted', 'message': 'Activate the device first'})
                 return
 
             client = dict(row)
@@ -14971,6 +15004,8 @@ PersistentKeepalive = 25
                 unmon_list = json.loads(unmon_val) if isinstance(unmon_val, str) else (unmon_val or [])
             except Exception:
                 unmon_list = []
+            if body.get('local_unmonitored_sync') and isinstance(body.get('unmonitored_integrations'), list):
+                unmon_list = [str(x).strip() for x in body['unmonitored_integrations'] if str(x).strip()]
 
             # Autonomous Boot Slot Recovery & Slot B Identification (§3.D.5)
             boot_slot = str(sys_dict.get('boot_slot') or '').upper()
@@ -15034,11 +15069,27 @@ PersistentKeepalive = 25
                     pending_cmd = auto_cmd_payload
                     print(f"[AUTO_UPDATE] Autonomously dispatched '{chosen_action}' for client '{client_id}' on heartbeat pulse.", flush=True)
 
+            # Anti-piracy hardware & dealer activation verification
+            req_macs = set()
+            if isinstance(net_dict, dict):
+                for mkey in ('mac_address', 'mac'):
+                    if net_dict.get(mkey):
+                        req_macs.add(str(net_dict[mkey]).strip().upper())
+                for m_item in (net_dict.get('mac_addresses') or []):
+                    if m_item:
+                        req_macs.add(str(m_item).strip().upper())
+            reg_mac = str(client.get('mac_address') or '').strip().upper()
+            hw_mismatch = bool(reg_mac and reg_mac not in ('UNKNOWN', 'NONE', 'NULL', '') and req_macs and reg_mac not in req_macs)
+            act_status = str(client.get('approval_status') or 'approved').strip().lower()
+            is_activated = (act_status == 'approved') and (not hw_mismatch)
             resp_payload = {
                 'ok': True,
                 'server_time': now,
                 'remote_enabled': bool(client.get('remote_enabled', 1)),
-                'unmonitored_integrations': unmon_list
+                'unmonitored_integrations': unmon_list,
+                'activated': is_activated,
+                'activation_status': 'hardware_mismatch' if hw_mismatch else act_status,
+                'activation_message': 'Active' if is_activated else 'Activate the device first'
             }
             if pending_bk:
                 resp_payload['backup_trigger'] = {
@@ -15073,6 +15124,7 @@ PersistentKeepalive = 25
                                 knx_ip = ?,
                                 knx_port = ?,
                                 technologies_json = ?,
+                                unmonitored_integrations = ?,
                                 backups_json = ?,
                                 pending_backup = CASE WHEN ? IS NOT NULL THEN NULL ELSE pending_backup END,
                                 pending_command = CASE WHEN ? IS NOT NULL THEN NULL ELSE pending_command END,
@@ -15087,6 +15139,7 @@ PersistentKeepalive = 25
                             knx_ip_val,
                             knx_port_val,
                             json.dumps(tech_dict),
+                            json.dumps(unmon_list),
                             json.dumps(backups_list),
                             pending_bk,
                             pending_cmd,
@@ -15364,6 +15417,167 @@ PersistentKeepalive = 25
                     'unmonitored_integrations': unmon,
                     'message': f"Integration {tech_key} monitoring {'enabled' if monitored else 'muted (alerts suppressed)'}"
                 })
+            except Exception as e:
+                self.send_json(500, {'error': str(e)})
+            return
+
+        # 20.1a Toggle Device Activation Status (Manufacturer or Dealer)
+        elif parsed.path == '/api/clients/toggle_activation':
+            user = self.get_authenticated_user()
+            if not user or user.get('role') not in ('manufacturer', 'dealer'):
+                self.send_json(403, {'error': 'Dealer or Manufacturer authorization required'})
+                return
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+                body = json.loads(self.rfile.read(content_length).decode('utf-8'))
+                client_id = str(body.get('client_id', '')).strip()
+                activated = bool(body.get('activated', True))
+                if not client_id:
+                    self.send_json(400, {'error': 'Missing client_id'})
+                    return
+
+                with DB_LOCK:
+                    conn = get_db_connection()
+                    cur = conn.cursor()
+                    cur.execute("SELECT * FROM clients WHERE client_id = ?", (client_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        conn.close()
+                        self.send_json(404, {'error': 'Client site not found'})
+                        return
+                    client = dict(row)
+                    if user['role'] == 'dealer' and client.get('dealer_id') != user['id']:
+                        conn.close()
+                        self.send_json(403, {'error': 'Access denied: Client belongs to another dealer'})
+                        return
+                    new_status = 'approved' if activated else 'deactivated'
+                    conn.execute("UPDATE clients SET approval_status = ? WHERE client_id = ?", (new_status, client_id))
+                    conn.commit()
+                    conn.close()
+
+                sync_caddy_ingress(client_id, client.get('dashboard_port', 10001), 'http', bool(activated and client.get('remote_enabled', 1)), force=True, wg_ip=client.get('wg_ip'))
+                publish_mqtt_message(f'gavasah/lifecycle/clients/{client_id}', {
+                    'event': 'client_activated' if activated else 'client_deactivated',
+                    'client_id': client_id,
+                    'activated': activated,
+                    'status': new_status,
+                    'message': 'Active' if activated else 'Activate the device first'
+                }, retain=True)
+                append_client_log(
+                    client_id,
+                    'INFO' if activated else 'WARNING',
+                    'DEVICE_ACTIVATION',
+                    f"Device {'ACTIVATED' if activated else 'DEACTIVATED'} by {user['role']} {user['name']}."
+                )
+                self.send_json(200, {
+                    'ok': True,
+                    'activated': activated,
+                    'approval_status': new_status,
+                    'message': f"Device '{client.get('name', client_id)}' {'activated' if activated else 'deactivated (all add-ons locked)'}."
+                })
+            except Exception as e:
+                self.send_json(500, {'error': str(e)})
+            return
+
+        # 20.1b Universal Anti-Piracy License & Hardware Verification API (All Gavasah Add-ons)
+        elif parsed.path == '/api/license/verify':
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+                raw_body = self.rfile.read(content_length).decode('utf-8') if content_length > 0 else '{}'
+                body = json.loads(raw_body or '{}')
+                client_id = str(body.get('client_id', '')).strip()
+                auth_hdr = self.headers.get('Authorization', '').replace('Bearer ', '').strip()
+                secret = str(body.get('auth_key') or body.get('auth_secret') or auth_hdr or '').strip()
+
+                if not client_id:
+                    self.send_json(200, {'ok': True, 'activated': False, 'status': 'missing_client_id', 'message': 'Activate the device first'})
+                    return
+
+                with DB_LOCK:
+                    conn = get_db_connection()
+                    cur = conn.cursor()
+                    cur.execute("SELECT * FROM clients WHERE lower(client_id) = lower(?)", (client_id,))
+                    row = cur.fetchone()
+                    conn.close()
+
+                if not row:
+                    self.send_json(200, {'ok': True, 'activated': False, 'status': 'deleted', 'message': 'Activate the device first'})
+                    return
+
+                client = dict(row)
+                expected_secret = (client.get('auth_secret') or '').strip()
+                if expected_secret and secret != expected_secret:
+                    self.send_json(200, {'ok': True, 'activated': False, 'status': 'invalid_credentials', 'message': 'Activate the device first'})
+                    return
+
+                act_status = str(client.get('approval_status') or 'approved').strip().lower()
+                if act_status != 'approved':
+                    self.send_json(200, {'ok': True, 'activated': False, 'status': act_status, 'message': 'Activate the device first'})
+                    return
+
+                # Hardware fingerprint lock (anti-backup-cloning protection)
+                sent_macs = set()
+                if body.get('mac_address'):
+                    sent_macs.add(str(body['mac_address']).strip().upper())
+                for m in (body.get('mac_addresses') or []):
+                    if m:
+                        sent_macs.add(str(m).strip().upper())
+                reg_mac = str(client.get('mac_address') or '').strip().upper()
+                if reg_mac and reg_mac not in ('UNKNOWN', 'NONE', 'NULL', '') and sent_macs and reg_mac not in sent_macs:
+                    self.send_json(200, {'ok': True, 'activated': False, 'status': 'hardware_mismatch', 'message': 'Activate the device first'})
+                    return
+
+                try:
+                    unmon = json.loads(client.get('unmonitored_integrations') or '[]')
+                except Exception:
+                    unmon = []
+
+                self.send_json(200, {
+                    'ok': True,
+                    'activated': True,
+                    'status': 'approved',
+                    'message': 'Device activated',
+                    'client_id': client['client_id'],
+                    'name': client.get('name'),
+                    'dealer_name': client.get('dealer_name'),
+                    'serial_number': client.get('serial_number'),
+                    'mac_address': client.get('mac_address'),
+                    'unmonitored_integrations': unmon
+                })
+            except Exception as e:
+                self.send_json(500, {'error': str(e)})
+            return
+
+        # 20.1c Sync Unmonitored Integrations from Gateway Agent Sidebar UI
+        elif parsed.path == '/api/client/sync_unmonitored':
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+                body = json.loads(self.rfile.read(content_length).decode('utf-8'))
+                client_id = str(body.get('client_id', '')).strip()
+                secret = str(body.get('auth_key') or '').strip()
+                unmon = body.get('unmonitored_integrations')
+                if not client_id or not isinstance(unmon, list):
+                    self.send_json(400, {'error': 'Missing client_id or unmonitored_integrations list'})
+                    return
+                with DB_LOCK:
+                    conn = get_db_connection()
+                    cur = conn.cursor()
+                    cur.execute("SELECT auth_secret FROM clients WHERE client_id = ?", (client_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        conn.close()
+                        self.send_json(404, {'error': 'Client not found'})
+                        return
+                    expected_secret = (row['auth_secret'] or '').strip()
+                    if expected_secret and secret != expected_secret:
+                        conn.close()
+                        self.send_json(403, {'error': 'Unauthorized'})
+                        return
+                    clean_unmon = sorted(list({str(x).strip() for x in unmon if str(x).strip()}))
+                    conn.execute("UPDATE clients SET unmonitored_integrations = ? WHERE client_id = ?", (json.dumps(clean_unmon), client_id))
+                    conn.commit()
+                    conn.close()
+                self.send_json(200, {'ok': True, 'unmonitored_integrations': clean_unmon})
             except Exception as e:
                 self.send_json(500, {'error': str(e)})
             return

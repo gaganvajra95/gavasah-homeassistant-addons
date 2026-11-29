@@ -326,17 +326,38 @@ elif nc -z 127.0.0.1 8123 2>/dev/null || (exec 3<>/dev/tcp/127.0.0.1/8123) 2>/de
 fi
 echo "[+] Forwarding Ingress to Local Home Assistant Core on port $LOCAL_HA_PORT..."
 
-# 6. Launch AutoSSH Reverse Tunnel
-echo "[+] Launching AutoSSH Ingress Tunnel to $HUB_HOST:$HUB_PORT..."
+# 6. Launch Activation-Gated AutoSSH Reverse Tunnel
+echo "[+] Launching Activation-Gated AutoSSH Ingress Tunnel to $HUB_HOST:$HUB_PORT..."
 export AUTOSSH_GATETIME=0
 export AUTOSSH_POLL=30
 
-exec autossh -M 0 -N \
-    -o "ConnectTimeout=5" \
-    -o "ServerAliveInterval=15" \
-    -o "ServerAliveCountMax=3" \
-    -o "ExitOnForwardFailure=yes" \
-    -p "$HUB_PORT" \
-    -R "127.0.0.1:${DASH_PORT}:127.0.0.1:${LOCAL_HA_PORT}" \
-    -R "127.0.0.1:${SSH_PORT}:127.0.0.1:22" \
-    "$CLIENT_ID@$HUB_HOST"
+is_device_activated() {
+    python3 -c "import json,sys; d=json.load(open('/data/activation_state.json')); sys.exit(0 if d.get('activated') else 1)" 2>/dev/null
+}
+
+sleep 2
+TUNNEL_PID=""
+while true; do
+    if is_device_activated; then
+        if [ -z "$TUNNEL_PID" ] || ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+            autossh -M 0 -N \
+                -o "ConnectTimeout=5" \
+                -o "ServerAliveInterval=15" \
+                -o "ServerAliveCountMax=3" \
+                -o "ExitOnForwardFailure=yes" \
+                -p "$HUB_PORT" \
+                -R "127.0.0.1:${DASH_PORT}:127.0.0.1:${LOCAL_HA_PORT}" \
+                -R "127.0.0.1:${SSH_PORT}:127.0.0.1:22" \
+                "$CLIENT_ID@$HUB_HOST" &
+            TUNNEL_PID=$!
+            echo "[✓] AutoSSH tunnel started (PID $TUNNEL_PID)."
+        fi
+    else
+        if [ -n "$TUNNEL_PID" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+            echo "[!] Activate the device first — stopping AutoSSH reverse tunnel."
+            kill -9 "$TUNNEL_PID" 2>/dev/null || true
+            TUNNEL_PID=""
+        fi
+    fi
+    sleep 10
+done

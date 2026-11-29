@@ -42,15 +42,148 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.3.5"
+ADDON_VERSION = "1.4.0"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 60
 STABILIZATION_SEC = 300
 
 UNMONITORED_CACHE_FILE = "/data/unmonitored_integrations.json"
 SELF_HEALING_CACHE_FILE = "/data/self_healing_registry.json"
+ACTIVATION_STATE_FILE = "/data/activation_state.json"
 
 _healing_lock = threading.Lock()
+_local_toggle_dirty = False
+_local_toggle_ts = 0.0
+_activation_state = {
+    "activated": False,
+    "status": "checking",
+    "message": "Activate the device first",
+    "checked_at": 0,
+    "mac_address": "",
+    "mac_addresses": []
+}
+
+def _save_activation_state(state_dict):
+    try:
+        os.makedirs(os.path.dirname(ACTIVATION_STATE_FILE), exist_ok=True)
+        tmp = f"{ACTIVATION_STATE_FILE}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state_dict, f, indent=2)
+        os.replace(tmp, ACTIVATION_STATE_FILE)
+    except Exception:
+        pass
+
+def get_host_macs():
+    macs = []
+    primary = ""
+    try:
+        net = supervisor_get("network/info")
+        if isinstance(net, dict):
+            for iface in net.get("interfaces", []):
+                m = str(iface.get("mac") or "").strip().upper()
+                if m and m not in macs:
+                    macs.append(m)
+                if iface.get("primary") and m:
+                    primary = m
+    except Exception:
+        pass
+    if not primary and macs:
+        primary = macs[0]
+    return primary, macs
+
+def verify_device_activation(opts):
+    global _activation_state
+    import ssl
+    ctx = ssl._create_unverified_context()
+    cid = str(opts.get("client_id", "")).strip()
+    sec = str(opts.get("auth_key", "")).strip()
+    hub = opts.get("hub_host", "dealer.gavasah.com")
+    primary_mac, macs = get_host_macs()
+
+    if not cid:
+        _activation_state.update({"activated": False, "status": "missing_client_id", "message": "Activate the device first", "mac_address": primary_mac, "mac_addresses": macs})
+        _save_activation_state(_activation_state)
+        return dict(_activation_state)
+
+    payload = json.dumps({
+        "client_id": cid,
+        "auth_key": sec,
+        "mac_address": primary_mac,
+        "mac_addresses": macs
+    }).encode("utf-8")
+
+    for ep in ["https://dealer.gavasah.com/api/license/verify", f"https://{hub}/api/license/verify", f"http://{hub}:3000/api/license/verify"]:
+        req = urllib.request.Request(ep, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+                if resp.status == 200:
+                    d = json.loads(resp.read().decode("utf-8"))
+                    act = bool(d.get("activated", False))
+                    st = d.get("status", "approved" if act else "unactivated")
+                    msg = d.get("message", "Device activated" if act else "Activate the device first")
+                    _activation_state = {
+                        "activated": act,
+                        "status": st,
+                        "message": msg,
+                        "checked_at": int(time.time()),
+                        "mac_address": primary_mac,
+                        "mac_addresses": macs,
+                        "client_id": cid,
+                        "dealer_name": d.get("dealer_name", ""),
+                        "serial_number": d.get("serial_number", "")
+                    }
+                    _save_activation_state(_activation_state)
+                    if not act:
+                        log(f"[!] LICENSE LOCKED: Activate the device first (status={st}, client={cid})")
+                    return dict(_activation_state)
+        except Exception:
+            continue
+
+    # Load previous verified state if recently verified on this hardware MAC
+    try:
+        if os.path.exists(ACTIVATION_STATE_FILE):
+            with open(ACTIVATION_STATE_FILE, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if cached.get("activated") and cached.get("client_id") == cid and (not primary_mac or not cached.get("mac_address") or cached.get("mac_address") == primary_mac):
+                _activation_state = cached
+                return dict(_activation_state)
+    except Exception:
+        pass
+    _activation_state.update({"activated": False, "status": "hub_unreachable", "message": "Activate the device first", "mac_address": primary_mac, "mac_addresses": macs, "client_id": cid})
+    _save_activation_state(_activation_state)
+    return dict(_activation_state)
+
+def sync_local_unmonitored_to_hub(opts, unmon_list):
+    import ssl
+    ctx = ssl._create_unverified_context()
+    cid = str(opts.get("client_id", "")).strip()
+    sec = str(opts.get("auth_key", "")).strip()
+    hub = opts.get("hub_host", "dealer.gavasah.com")
+    data = json.dumps({"client_id": cid, "auth_key": sec, "unmonitored_integrations": unmon_list}).encode("utf-8")
+    for ep in ["https://dealer.gavasah.com/api/client/sync_unmonitored", f"https://{hub}/api/client/sync_unmonitored"]:
+        req = urllib.request.Request(ep, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=8) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            continue
+    return False
+
+def set_local_unmonitored_toggle(key, monitored, opts):
+    global _local_toggle_dirty, _local_toggle_ts
+    cur = get_unmonitored_integrations()
+    s = set(cur)
+    if monitored:
+        s.discard(key)
+    else:
+        s.add(key)
+    new_list = sorted(list(s))
+    _local_toggle_dirty = True
+    _local_toggle_ts = time.time()
+    update_unmonitored_integrations(new_list)
+    threading.Thread(target=sync_local_unmonitored_to_hub, args=(opts, new_list), daemon=True).start()
+    return True, {"ok": True, "key": key, "monitored": monitored, "unmonitored_integrations": new_list}
 
 def get_unmonitored_integrations():
     try:
@@ -342,7 +475,7 @@ def execute_subsystem_remediation(subsystem, tech_data, opts, attempt_num):
         elif subsystem == "zigbee":
             zigbee_info = tech_data.get("zigbee", {})
             insts = zigbee_info.get("instances", [])
-            failed_insts = [i for i in insts if not i.get("running") or i.get("state") != "started"]
+            failed_insts = [i for i in insts if not i.get("muted") and (not i.get("running") or i.get("state") != "started")]
             if failed_insts:
                 restarted = []
                 for fi in failed_insts:
@@ -1334,9 +1467,13 @@ def detect_all_technologies(opts):
     """
     addons_resp = supervisor_get("addons")
     addons_list = addons_resp.get("addons", []) if isinstance(addons_resp, dict) else []
+    unmonitored = set(get_unmonitored_integrations())
 
-    # 1. KNX Auto-Detection
-    knx_info = auto_detect_knx_gateway(opts)
+    # 1. KNX Auto-Detection (skip error checks if muted)
+    if "knx" in unmonitored:
+        knx_info = {"configured": True, "reachable": True, "muted": True, "status": "muted", "offline_reason": ""}
+    else:
+        knx_info = auto_detect_knx_gateway(opts)
     if knx_info.get("configured") and knx_info.get("reachable"):
         knx_info["status"] = "online"
         knx_info["offline_reason"] = ""
@@ -1351,21 +1488,25 @@ def detect_all_technologies(opts):
         knx_info["status"] = "not_configured"
         knx_info["offline_reason"] = "No KNX integration configured on this gateway"
 
-    # 2. Zigbee: Detect ALL Zigbee2MQTT Add-on instances
+    # 2. Zigbee: Detect ALL Zigbee2MQTT Add-on instances separately with per-instance mute
     z2m_instances = []
     for a in addons_list:
         slug = str(a.get("slug", "")).lower()
         name = str(a.get("name", "")).lower()
         if "zigbee2mqtt" in slug or "zigbee2mqtt" in name or "zigbee 2 mqtt" in name:
+            zkey = f"z2m_{slug}"
+            is_muted = ("zigbee" in unmonitored) or (zkey in unmonitored) or (slug in unmonitored)
             is_running = (a.get("state") == "started")
             z2m_instances.append({
                 "name": a.get("name", "Zigbee2MQTT"),
                 "slug": a.get("slug", ""),
+                "key": zkey,
                 "version": a.get("version", ""),
                 "state": a.get("state", "unknown"),
+                "muted": is_muted,
                 "running": is_running,
-                "status": "online" if is_running else "offline",
-                "offline_reason": "" if is_running else f"Container state: {a.get('state', 'stopped')}"
+                "status": "muted" if is_muted else ("online" if is_running else "offline"),
+                "offline_reason": "" if (is_muted or is_running) else f"Container state: {a.get('state', 'stopped')}"
             })
 
     # Check native ZHA (Zigbee Home Automation)
@@ -1384,16 +1525,20 @@ def detect_all_technologies(opts):
     zigbee_status = "not_configured"
     zigbee_offline_reason = ""
     if z2m_instances:
-        running_insts = [i for i in z2m_instances if i.get("running")]
-        failed_insts = [i for i in z2m_instances if not i.get("running")]
-        if running_insts and not failed_insts:
-            zigbee_status = "online"
-        elif running_insts and failed_insts:
-            zigbee_status = "degraded"
-            zigbee_offline_reason = f"{len(failed_insts)} of {len(z2m_instances)} instances stopped/error: " + ", ".join([f"{i['name']} ({i['state']})" for i in failed_insts])
+        active_insts = [i for i in z2m_instances if not i.get("muted")]
+        if not active_insts:
+            zigbee_status = "muted"
         else:
-            zigbee_status = "offline"
-            zigbee_offline_reason = "All instances stopped/error: " + ", ".join([f"{i['name']} ({i['state']})" for i in failed_insts])
+            running_insts = [i for i in active_insts if i.get("running")]
+            failed_insts = [i for i in active_insts if not i.get("running")]
+            if running_insts and not failed_insts:
+                zigbee_status = "online"
+            elif running_insts and failed_insts:
+                zigbee_status = "degraded"
+                zigbee_offline_reason = f"{len(failed_insts)} of {len(active_insts)} instances stopped/error: " + ", ".join([f"{i['name']} ({i['state']})" for i in failed_insts])
+            else:
+                zigbee_status = "offline"
+                zigbee_offline_reason = "All active instances stopped/error: " + ", ".join([f"{i['name']} ({i['state']})" for i in failed_insts])
     elif zha_detected:
         zigbee_status = "online"
 
@@ -1428,9 +1573,11 @@ def detect_all_technologies(opts):
                 "reason": e.get('reason', '')
             })
 
-        # Track any failed/error integration (ignore user-disabled or discovery-ignored)
+        # Track any failed/error integration (ignore user-disabled, discovery-ignored, or muted)
         if state in ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'] and not e.get('disabled_by') and e.get('source') != 'ignore':
             if domain in ['knx', 'lutron', 'lutron_caseta', 'lutron_homeworks', 'matter', 'coolmaster', 'coolmasternet', 'coolautomation', 'zha', 'zigbee']:
+                continue
+            if domain in unmonitored or f"core_{domain}" in unmonitored or "failed_core_entries" in unmonitored:
                 continue
             failed_core_entries.append({
                 "entry_id": e.get('entry_id'),
@@ -2256,13 +2403,157 @@ def send_heartbeat(hub_host, payload):
             continue
     return False, {}
 
+def build_sidebar_monitor_state(opts):
+    unmonitored = set(get_unmonitored_integrations())
+    tech = detect_all_technologies(opts)
+    addons_resp = supervisor_get("addons")
+    addons_list = addons_resp.get("addons", []) if isinstance(addons_resp, dict) else []
+    core_entries = get_ha_config_entries()
+    items = []
+
+    # 1. Separate Zigbee2MQTT add-on instances + ZHA
+    zinfo = tech.get("zigbee", {})
+    for zi in zinfo.get("instances", []):
+        zkey = zi.get("key") or f"z2m_{zi.get('slug', '').lower()}"
+        items.append({
+            "key": zkey,
+            "name": zi.get("name", "Zigbee2MQTT"),
+            "group": "zigbee",
+            "category": f"Z2M ({zi.get('slug', '')})",
+            "status": zi.get("status", "unknown"),
+            "monitored": (zkey not in unmonitored) and ("zigbee" not in unmonitored),
+            "detail": zi.get("offline_reason") or f"Container state: {zi.get('state', 'unknown')}"
+        })
+    if zinfo.get("zha_detected"):
+        items.append({
+            "key": "zigbee",
+            "name": "Zigbee Home Automation (ZHA)",
+            "group": "zigbee",
+            "category": "ZHA",
+            "status": zinfo.get("status", "online"),
+            "monitored": "zigbee" not in unmonitored,
+            "detail": zinfo.get("offline_reason") or "Native ZHA Integration"
+        })
+
+    # 2. Core Subsystems (KNX, Matter, Lutron, CoolMaster)
+    knx = tech.get("knx", {})
+    items.append({
+        "key": "knx",
+        "name": "KNX IP Gateway",
+        "group": "subsystem",
+        "category": "KNX",
+        "status": knx.get("status", "not_configured"),
+        "monitored": "knx" not in unmonitored,
+        "detail": knx.get("offline_reason") or (f"{knx.get('gateway_ip')}:{knx.get('gateway_port', 3671)}" if knx.get("configured") else "No KNX integration configured")
+    })
+    mat = tech.get("matter", {})
+    if mat.get("detected"):
+        items.append({
+            "key": "matter",
+            "name": "Matter Server",
+            "group": "subsystem",
+            "category": "Matter",
+            "status": "muted" if "matter" in unmonitored else mat.get("status", "unknown"),
+            "monitored": "matter" not in unmonitored,
+            "detail": "" if "matter" in unmonitored else (mat.get("offline_reason") or f"State: {mat.get('state')}")
+        })
+    lut = tech.get("lutron", {})
+    if lut.get("detected"):
+        items.append({
+            "key": "lutron",
+            "name": f"Lutron ({lut.get('type', 'Lutron')})",
+            "group": "subsystem",
+            "category": "Lutron",
+            "status": "muted" if "lutron" in unmonitored else lut.get("status", "unknown"),
+            "monitored": "lutron" not in unmonitored,
+            "detail": "" if "lutron" in unmonitored else (lut.get("offline_reason") or f"{len(lut.get('entries', []))} bridge(s)")
+        })
+    cm = tech.get("coolmaster", {})
+    if cm.get("detected"):
+        items.append({
+            "key": "coolmaster",
+            "name": "CoolMasterNet HVAC",
+            "group": "subsystem",
+            "category": "HVAC",
+            "status": "muted" if "coolmaster" in unmonitored else cm.get("status", "unknown"),
+            "monitored": "coolmaster" not in unmonitored,
+            "detail": "" if "coolmaster" in unmonitored else (cm.get("offline_reason") or f"{len(cm.get('entries', []))} controller(s)")
+        })
+
+    # 3. Other Installed Add-ons (excluding Z2M already listed & Cloud Agent itself)
+    for a in addons_list:
+        slug = str(a.get("slug", "")).lower()
+        name = str(a.get("name", ""))
+        if not slug or "gavasah-cloud-agent" in slug or "zigbee2mqtt" in slug or "zigbee2mqtt" in name.lower():
+            continue
+        akey = f"addon_{slug}"
+        st = a.get("state", "stopped")
+        items.append({
+            "key": akey,
+            "name": name,
+            "group": "addon",
+            "category": "Add-on",
+            "status": "muted" if akey in unmonitored else ("online" if st == "started" else st),
+            "monitored": akey not in unmonitored,
+            "detail": f"Slug: {slug} | Version: {a.get('version', '')} | State: {st}"
+        })
+
+    # 4. Other HA Core Integrations (Wiz, Frigate, ONVIF, Hikvision, etc.)
+    seen_domains = set(["knx", "lutron", "lutron_caseta", "lutron_homeworks", "matter", "coolmaster", "coolmasternet", "coolautomation", "zha", "zigbee"])
+    for e in core_entries:
+        if not isinstance(e, dict) or is_entry_ignored_or_disabled(e):
+            continue
+        dom = str(e.get("domain", "")).strip().lower()
+        if not dom or dom in seen_domains or dom in ("hassio", "sun", "zone", "person", "mobile_app", "met", "radio_browser", "backup", "analytics", "default_config", "go2rtc"):
+            continue
+        seen_domains.add(dom)
+        ckey = f"core_{dom}"
+        st = e.get("state", "loaded")
+        is_m = (ckey not in unmonitored) and (dom not in unmonitored)
+        items.append({
+            "key": ckey,
+            "name": e.get("title") or dom.upper(),
+            "group": "core",
+            "category": dom,
+            "status": "muted" if not is_m else ("online" if st == "loaded" else st),
+            "monitored": is_m,
+            "detail": e.get("reason") or f"Integration state: {st}"
+        })
+
+    return {
+        "activated": bool(_activation_state.get("activated", False)),
+        "activation_status": _activation_state.get("status", "checking"),
+        "activation_message": _activation_state.get("message", "Activate the device first"),
+        "client_id": opts.get("client_id", ""),
+        "mac_address": _activation_state.get("mac_address", ""),
+        "version": ADDON_VERSION,
+        "items": items
+    }
+
 def main():
-    log(f"Starting Gavasah Cloud Agent Telemetry Engine v{ADDON_VERSION} (Autonomous Self-Healing: 5 attempts, 60s cooldown)...")
+    global _local_toggle_dirty
+    log(f"Starting Gavasah Cloud Agent Telemetry Engine v{ADDON_VERSION} (Ingress UI + Activation Guard + Self-Healing)...")
     opts = load_options()
     hub_host = opts.get("hub_host", "122.175.49.35")
     interval = int(opts.get("heartbeat_interval", 60))
 
     log(f"Configured Hub: {hub_host} | Client: {opts.get('client_id')} | Interval: {interval}s")
+
+    # Initial Anti-Piracy Activation Verification
+    verify_device_activation(opts)
+
+    # Start Home Assistant Sidebar Ingress UI (Port 8099)
+    try:
+        from ingress_ui import start_ingress_server
+        start_ingress_server(
+            lambda: build_sidebar_monitor_state(load_options()),
+            lambda k, m: set_local_unmonitored_toggle(k, m, load_options()),
+            lambda: verify_device_activation(load_options()),
+            log,
+            port=8099
+        )
+    except Exception as e:
+        log(f"[!] Could not start Ingress UI: {e}")
 
     # Initial sync of Home Assistant External Network URL, Supervisor Toggles, and IP Ban Self-Healing
     ensure_external_url(opts)
@@ -2270,30 +2561,28 @@ def main():
     auto_heal_ip_bans_and_proxy()
     load_healing_registry()
 
-    # Start High-Speed MQTT Telemetry Engine (publishes every 30-60s)
+    # Start High-Speed MQTT Telemetry Engine (publishes only when activated)
     try:
         mqtt_engine = MqttTelemetryEngine(opts, collect_telemetry, handle_remote_command, log)
         mqtt_engine.start()
     except Exception as e:
         log(f"Notice: Could not start MQTT telemetry engine: {e}")
 
-    # Immediate Second-0 Initial Pulse on Startup (Eliminates 60s onboarding wait)
-    try:
-        init_payload = collect_telemetry(opts)
-        publish_local_entities(init_payload)
-        init_ok, init_st = send_heartbeat(hub_host, init_payload)
-        if init_ok:
-            log(f"Immediate second-0 startup heartbeat acknowledged by hub: {init_st}")
-            if isinstance(init_st, dict) and "unmonitored_integrations" in init_st:
-                update_unmonitored_integrations(init_st["unmonitored_integrations"])
-    except Exception as e:
-        log(f"Initial startup heartbeat notice: {e}")
-
     loop_count = 0
     while True:
         try:
             opts = load_options()
+            act_info = verify_device_activation(opts)
+            if not act_info.get("activated"):
+                log(f"[!] Activate the device first (status={act_info.get('status')}). Core monitoring & tunnels paused.")
+                time.sleep(min(30, interval))
+                continue
+
             payload = collect_telemetry(opts)
+            if _local_toggle_dirty or (time.time() - _local_toggle_ts < 30.0):
+                payload["local_unmonitored_sync"] = True
+                payload["unmonitored_integrations"] = get_unmonitored_integrations()
+                _local_toggle_dirty = False
 
             # 1. Update native Home Assistant UI entities
             publish_local_entities(payload)
@@ -2312,7 +2601,10 @@ def main():
             if success:
                 log(f"Heartbeat OK | Slot: {slot}{recovery} | IP: {payload['network']['local_ipv4']} | KNX: {payload['knx_status'].get('reachable')}")
                 if isinstance(hub_resp, dict):
-                    if "unmonitored_integrations" in hub_resp:
+                    if hub_resp.get("activated") is False:
+                        _activation_state.update({"activated": False, "status": hub_resp.get("activation_status", "deactivated"), "message": "Activate the device first"})
+                        _save_activation_state(_activation_state)
+                    elif "unmonitored_integrations" in hub_resp and not _local_toggle_dirty and (time.time() - _local_toggle_ts >= 30.0):
                         update_unmonitored_integrations(hub_resp["unmonitored_integrations"])
                     if hub_resp.get("backup_trigger"):
                         handle_backup_trigger_async(hub_host, opts, hub_resp["backup_trigger"])

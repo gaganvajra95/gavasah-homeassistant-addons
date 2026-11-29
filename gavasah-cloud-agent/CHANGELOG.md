@@ -5,6 +5,15 @@ All notable changes to the **Gavasah Cloud Agent** Home Assistant Add-on will be
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-11-29
+
+### Added
+- **Home Assistant Sidebar Tab (Ingress Panel)**: Added native HA sidebar panel (`Gavasah Cloud`) listing all detected subsystems, core integrations, installed add-ons, and each Zigbee2MQTT (Z2M) add-on instance individually with mute toggles.
+- **Per-Instance Monitoring Mute**: Disabling any item or individual Z2M add-on on the sidebar page immediately halts local error checking, auto-healing, and error alerts for that item, synced bidirectionally with the Dealer Hub.
+- **Anti-Piracy Dealer Activation Lock**: Enforces hardware-bound activation verification against the Dealer Dashboard; deactivating or deleting the device locks functionality and displays "Activate the device first".
+
+---
+
 ## [1.3.5] - 2026-10-22
 
 ### Added
