@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.1"
+ADDON_VERSION = "1.5.2"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 60
 STABILIZATION_SEC = 300
@@ -293,6 +293,19 @@ def verify_device_activation(opts):
                                 supervisor_post("addons/self/restart", {}, timeout=10)
                     if not act:
                         log(f"[!] LICENSE LOCKED: Activate the device first (status={st}, client={cid})")
+                        if d.get("revert_to_factory") and cid and cid != "factory-unclaimed":
+                            log(f"[FACTORY-REVERT] Client '{cid}' deleted from fleet — reverting to zero-touch factory standby (SN={sn_opt})...")
+                            rev_opts = dict(opts)
+                            rev_opts["client_id"] = "factory-unclaimed"
+                            if sn_opt:
+                                rev_opts["serial_number"] = sn_opt
+                            supervisor_post("addons/self/options", {"options": rev_opts}, timeout=10)
+                            for fpath in (UNMONITORED_CACHE_FILE, SELF_HEALING_CACHE_FILE):
+                                try:
+                                    if os.path.exists(fpath):
+                                        os.remove(fpath)
+                                except Exception:
+                                    pass
                     enforce_lock_state(act, opts)
                     return dict(_activation_state)
         except Exception:

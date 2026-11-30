@@ -14490,13 +14490,60 @@ PersistentKeepalive = 25
                     return
                 dev_dict = dict(dev)
                 linked_cid = dev_dict.get('linked_client_id')
-                if linked_cid:
-                    purge_caddy_ingress(linked_cid)
-                    conn.execute("DELETE FROM clients WHERE client_id = ?", (linked_cid,))
+                # Find any client linked via linked_client_id OR serial_number
+                cur.execute("SELECT * FROM clients WHERE client_id = ? OR UPPER(serial_number) = UPPER(?)", (linked_cid or '', sn))
+                matched_clients = [dict(r) for r in cur.fetchall()]
                 conn.execute("DELETE FROM gateway_devices WHERE UPPER(serial_number) = UPPER(?)", (sn,))
+                for mc in matched_clients:
+                    conn.execute("DELETE FROM clients WHERE client_id = ?", (mc['client_id'],))
                 conn.commit()
                 conn.close()
-            self.send_json(200, {'ok': True, 'message': f"Gateway device '{sn}' and all credentials permanently deleted"})
+
+            # Purge all network/tunnel/disk/MQTT artifacts outside DB lock
+            for mc in matched_clients:
+                cid_m = mc['client_id']
+                try:
+                    if mc.get('wg_pubkey'):
+                        remove_wireguard_peer(mc['wg_pubkey'])
+                except Exception:
+                    pass
+                try:
+                    release_ets_port(cid_m)
+                except Exception:
+                    pass
+                try:
+                    teardown_client_tunnel(
+                        client_id=cid_m,
+                        dashboard_port=mc.get('dashboard_port'),
+                        ssh_port=mc.get('ssh_port'),
+                        ssh_public_key=mc.get('ssh_public_key') or mc.get('ssh_key')
+                    )
+                except Exception:
+                    pass
+                try:
+                    purge_caddy_ingress(cid_m)
+                except Exception:
+                    pass
+                try:
+                    log_file = os.path.join('/srv/gavasah-cloud/logs', f'{cid_m}.json')
+                    if os.path.exists(log_file):
+                        os.remove(log_file)
+                except Exception:
+                    pass
+                try:
+                    publish_mqtt_message(f'gavasah/lifecycle/clients/{cid_m}', {
+                        'event': 'client_deleted',
+                        'client_id': cid_m,
+                        'activated': False,
+                        'message': 'Activate the device first'
+                    }, retain=True)
+                except Exception:
+                    pass
+            try:
+                sync_ets_nat_rules()
+            except Exception:
+                pass
+            self.send_json(200, {'ok': True, 'message': f"Gateway device '{sn}' and all hardware/client artifacts permanently purged"})
             return
 
         # 12. Onboard New Client Site (Manufacturer, Dealers & Integrators)
@@ -15038,7 +15085,7 @@ PersistentKeepalive = 25
                 try:
                     with DB_LOCK:
                         conn_rel = get_db_connection()
-                        conn_rel.execute("UPDATE gateway_devices SET status = 'available', linked_client_id = NULL, linked_dealer_id = NULL WHERE UPPER(serial_number) = UPPER(?)", (dev_sn,))
+                        conn_rel.execute("UPDATE gateway_devices SET status = 'available', linked_client_id = NULL, linked_dealer_id = NULL, linked_at = NULL WHERE UPPER(serial_number) = UPPER(?)", (dev_sn,))
                         conn_rel.commit()
                         conn_rel.close()
                         print(f"[OK] Released gateway device '{dev_sn}' back to available hardware pool with preserved credentials.")
@@ -15049,6 +15096,14 @@ PersistentKeepalive = 25
                 client_id, 'INFO', 'CLIENT_DELETE',
                 f"Client site '{client.get('name', client_id)}' ({client_id}) deleted by {user['role']} {user['name']} (active state terminated)."
             )
+            publish_mqtt_message(f'gavasah/lifecycle/clients/{client_id}', {
+                'event': 'client_deleted',
+                'client_id': client_id,
+                'activated': False,
+                'revert_to_factory': True,
+                'serial_number': dev_sn or '',
+                'message': 'Activate the device first'
+            }, retain=True)
 
             self.send_json(200, {
                 'ok': True,
@@ -15810,7 +15865,20 @@ PersistentKeepalive = 25
                     conn.close()
 
                 if not row:
-                    self.send_json(200, {'ok': True, 'activated': False, 'status': 'not_activated', 'message': 'Activate the device first'})
+                    in_pool = False
+                    if serial_num:
+                        with DB_LOCK:
+                            c2 = get_db_connection()
+                            g_row = c2.execute("SELECT status FROM gateway_devices WHERE UPPER(serial_number) = UPPER(?)", (serial_num,)).fetchone()
+                            c2.close()
+                            in_pool = bool(g_row)
+                    self.send_json(200, {
+                        'ok': True,
+                        'activated': False,
+                        'status': 'available_unactivated' if in_pool else 'not_activated',
+                        'revert_to_factory': True,
+                        'message': 'Activate the device first'
+                    })
                     return
 
                 client = dict(row)
