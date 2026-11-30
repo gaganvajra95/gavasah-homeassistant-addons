@@ -10870,7 +10870,11 @@ function formatHeartbeatTime(diff) {
                 });
                 const data = await res.json();
                 if (res.ok && data.ok) {
-                    showToast(`Gavasah Gateway '${payload.name}' submitted successfully! Awaiting Manufacturer approval.`, 'success');
+                    if (data.client && data.client.approval_status === 'approved') {
+                        showToast(`Gavasah Gateway '${payload.name}' activated & auto-approved via Serial Number!`, 'success');
+                    } else {
+                        showToast(`Gavasah Gateway '${payload.name}' submitted successfully! Awaiting Manufacturer approval.`, 'success');
+                    }
                     closeOnboardModal();
                     await fetchFleet();
                     if (data.client && data.client.client_id) {
@@ -14632,10 +14636,11 @@ PersistentKeepalive = 25
             while ssh_port in existing_ssh_ports:
                 ssh_port += 1
 
-            # All newly created clients require explicit approval by Manufacturer in Client Approvals tab
+            # Auto-approve immediately if dealer/integrator/manufacturer activates using a valid pre-provisioned Serial Number
             is_mfg = (user.get('role') == 'manufacturer')
             approval_status = 'pending'
             effective_remote = False
+            auto_approved_by_sn = False
 
             # Gateway Hardware Linking via Serial Number
             req_serial = body.get('serial_number', '').strip().upper()
@@ -14650,6 +14655,10 @@ PersistentKeepalive = 25
                     dev_row = cur_dev.fetchone()
                     if dev_row:
                         d_dict = dict(dev_row)
+                        if d_dict.get('status') == 'linked' and d_dict.get('linked_client_id') and d_dict.get('linked_client_id') in c_data:
+                            conn_dev.close()
+                            self.send_json(400, {'error': f"Serial number '{req_serial}' is already activated on client '{d_dict['linked_client_id']}'"})
+                            return
                         assigned_serial_number = d_dict['serial_number']
                         assigned_mac_address = d_dict.get('mac_address') or assigned_mac_address
                         if d_dict.get('auth_secret'):
@@ -14661,6 +14670,10 @@ PersistentKeepalive = 25
                         cur_dev.execute("UPDATE gateway_devices SET status = 'linked', linked_client_id = ?, linked_dealer_id = ?, linked_at = ? WHERE UPPER(serial_number) = UPPER(?)",
                             (clean_id, assigned_dealer_id, int(time.time()), assigned_serial_number))
                         conn_dev.commit()
+                        # Valid pre-provisioned serial number -> Auto-Approve immediately without waiting for Manufacturer approval!
+                        approval_status = 'approved'
+                        effective_remote = True
+                        auto_approved_by_sn = True
                     else:
                         assigned_serial_number = req_serial
                         cur_dev.execute("""INSERT OR REPLACE INTO gateway_devices 
@@ -14714,8 +14727,8 @@ PersistentKeepalive = 25
             c_data[clean_id] = new_client
             save_clients_state(c_data)
 
-            # Ingress and SSH config: only activate ingress if approved by manufacturer
-            if is_mfg and effective_remote:
+            # Ingress and SSH config: activate immediately if auto-approved or approved
+            if approval_status == 'approved' and effective_remote:
                 sync_caddy_ingress(clean_id, dash_port, 'http', True, wg_ip=wg_ip)
                 prewarm_caddy_tls(domain)
             else:
@@ -14724,7 +14737,9 @@ PersistentKeepalive = 25
             if ssh_key:
                 sync_client_ssh_user(clean_id, ssh_key)
 
-            if is_mfg:
+            if auto_approved_by_sn:
+                append_client_log(clean_id, 'INFO', 'AUTO_APPROVED', f"Site '{client_name}' auto-approved via valid Serial Number '{assigned_serial_number}' by {user.get('name', 'User')} ({user.get('role', 'User').title()}).")
+            elif is_mfg:
                 append_client_log(clean_id, 'INFO', 'AWAITING_APPROVAL', f"Site '{client_name}' created by Manufacturer HQ. Remote ingress locked pending Client Approval review.")
             else:
                 append_client_log(clean_id, 'INFO', 'AWAITING_APPROVAL', f"Site '{client_name}' submitted for Manufacturer Approval by {user.get('name', 'User')} ({user.get('role', 'User').title()}). Remote ingress locked pending review.")
