@@ -15085,7 +15085,18 @@ PersistentKeepalive = 25
                 try:
                     with DB_LOCK:
                         conn_rel = get_db_connection()
-                        conn_rel.execute("UPDATE gateway_devices SET status = 'available', linked_client_id = NULL, linked_dealer_id = NULL, linked_at = NULL WHERE UPPER(serial_number) = UPPER(?)", (dev_sn,))
+                        used_d = {r[0] for r in conn_rel.execute("SELECT dashboard_port FROM clients WHERE dashboard_port IS NOT NULL").fetchall()} | {r[0] for r in conn_rel.execute("SELECT dashboard_port FROM gateway_devices WHERE dashboard_port IS NOT NULL").fetchall()}
+                        used_s = {r[0] for r in conn_rel.execute("SELECT ssh_port FROM clients WHERE ssh_port IS NOT NULL").fetchall()} | {r[0] for r in conn_rel.execute("SELECT ssh_port FROM gateway_devices WHERE ssh_port IS NOT NULL").fetchall()}
+                        used_d.add(int(client.get('dashboard_port') or 0))
+                        used_s.add(int(client.get('ssh_port') or 0))
+                        new_dp = 10001
+                        while new_dp in used_d: new_dp += 1
+                        new_sp = 22001
+                        while new_sp in used_s: new_sp += 1
+                        conn_rel.execute(
+                            "UPDATE gateway_devices SET status = 'available', linked_client_id = NULL, linked_dealer_id = NULL, linked_at = NULL, dashboard_port = ?, ssh_port = ? WHERE UPPER(serial_number) = UPPER(?)",
+                            (new_dp, new_sp, dev_sn)
+                        )
                         conn_rel.commit()
                         conn_rel.close()
                         print(f"[OK] Released gateway device '{dev_sn}' back to available hardware pool with preserved credentials.")
