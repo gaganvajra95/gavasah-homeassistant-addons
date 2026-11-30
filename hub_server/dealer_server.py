@@ -14663,9 +14663,9 @@ PersistentKeepalive = 25
                         assigned_mac_address = d_dict.get('mac_address') or assigned_mac_address
                         if d_dict.get('auth_secret'):
                             auth_secret = d_dict['auth_secret']
-                        if d_dict.get('dashboard_port'):
+                        if d_dict.get('dashboard_port') and int(d_dict['dashboard_port']) not in existing_dash_ports:
                             dash_port = int(d_dict['dashboard_port'])
-                        if d_dict.get('ssh_port'):
+                        if d_dict.get('ssh_port') and int(d_dict['ssh_port']) not in existing_ssh_ports:
                             ssh_port = int(d_dict['ssh_port'])
                         cur_dev.execute("UPDATE gateway_devices SET status = 'linked', linked_client_id = ?, linked_dealer_id = ?, linked_at = ? WHERE UPPER(serial_number) = UPPER(?)",
                             (clean_id, assigned_dealer_id, int(time.time()), assigned_serial_number))
@@ -15789,22 +15789,28 @@ PersistentKeepalive = 25
                 raw_body = self.rfile.read(content_length).decode('utf-8') if content_length > 0 else '{}'
                 body = json.loads(raw_body or '{}')
                 client_id = str(body.get('client_id', '')).strip()
+                serial_num = str(body.get('serial_number', '')).strip().upper()
+                mac_q = str(body.get('mac_address', '')).strip().upper()
                 auth_hdr = self.headers.get('Authorization', '').replace('Bearer ', '').strip()
                 secret = str(body.get('auth_key') or body.get('auth_secret') or auth_hdr or '').strip()
-
-                if not client_id:
-                    self.send_json(200, {'ok': True, 'activated': False, 'status': 'missing_client_id', 'message': 'Activate the device first'})
-                    return
 
                 with DB_LOCK:
                     conn = get_db_connection()
                     cur = conn.cursor()
-                    cur.execute("SELECT * FROM clients WHERE lower(client_id) = lower(?)", (client_id,))
-                    row = cur.fetchone()
+                    row = None
+                    if serial_num:
+                        cur.execute("SELECT * FROM clients WHERE UPPER(serial_number) = UPPER(?)", (serial_num,))
+                        row = cur.fetchone()
+                    if not row and client_id:
+                        cur.execute("SELECT * FROM clients WHERE lower(client_id) = lower(?)", (client_id,))
+                        row = cur.fetchone()
+                    if not row and mac_q and mac_q not in ('UNKNOWN', 'NONE', 'NULL', ''):
+                        cur.execute("SELECT * FROM clients WHERE UPPER(mac_address) = UPPER(?)", (mac_q,))
+                        row = cur.fetchone()
                     conn.close()
 
                 if not row:
-                    self.send_json(200, {'ok': True, 'activated': False, 'status': 'deleted', 'message': 'Activate the device first'})
+                    self.send_json(200, {'ok': True, 'activated': False, 'status': 'not_activated', 'message': 'Activate the device first'})
                     return
 
                 client = dict(row)
@@ -15858,7 +15864,14 @@ PersistentKeepalive = 25
                     'dealer_name': client.get('dealer_name'),
                     'serial_number': client.get('serial_number'),
                     'mac_address': client.get('mac_address'),
-                    'unmonitored_integrations': unmon
+                    'unmonitored_integrations': unmon,
+                    'auto_provision': {
+                        'client_id': client['client_id'],
+                        'auth_key': client.get('auth_secret', ''),
+                        'remote_dashboard_port': int(client.get('dashboard_port') or 10001),
+                        'remote_ssh_port': int(client.get('ssh_port') or 22001),
+                        'serial_number': client.get('serial_number') or ''
+                    }
                 })
             except Exception as e:
                 self.send_json(500, {'error': str(e)})

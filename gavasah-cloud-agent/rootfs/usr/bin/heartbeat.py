@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.0"
+ADDON_VERSION = "1.5.1"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 60
 STABILIZATION_SEC = 300
@@ -236,8 +236,10 @@ def verify_device_activation(opts):
         enforce_lock_state(False, opts)
         return dict(_activation_state)
 
+    sn_opt = str(opts.get("serial_number", "")).strip().upper()
     payload = json.dumps({
         "client_id": cid,
+        "serial_number": sn_opt,
         "auth_key": sec,
         "mac_address": hw["mac_address"],
         "mac_addresses": hw["mac_addresses"],
@@ -269,6 +271,26 @@ def verify_device_activation(opts):
                         "serial_number": d.get("serial_number", "")
                     }
                     _save_activation_state(_activation_state)
+                    if act and isinstance(d.get("auto_provision"), dict):
+                        ap = d["auto_provision"]
+                        new_cid = str(ap.get("client_id") or "").strip()
+                        new_key = str(ap.get("auth_key") or "").strip()
+                        new_dp = int(ap.get("remote_dashboard_port") or opts.get("remote_dashboard_port") or 10001)
+                        new_sp = int(ap.get("remote_ssh_port") or opts.get("remote_ssh_port") or 22001)
+                        new_sn = str(ap.get("serial_number") or sn_opt).strip()
+                        if new_cid and (new_cid != cid or (new_key and new_key != sec) or new_dp != int(opts.get("remote_dashboard_port") or 0) or new_sp != int(opts.get("remote_ssh_port") or 0)):
+                            log(f"[AUTO-PROVISION] Serial/Hardware claimed by dealer! Updating options to client_id={new_cid} (ports {new_dp}/{new_sp}) and restarting...")
+                            new_opts = dict(opts)
+                            new_opts["client_id"] = new_cid
+                            if new_key:
+                                new_opts["auth_key"] = new_key
+                            new_opts["remote_dashboard_port"] = new_dp
+                            new_opts["remote_ssh_port"] = new_sp
+                            if new_sn:
+                                new_opts["serial_number"] = new_sn
+                            ok_opt, _ = supervisor_post("addons/self/options", {"options": new_opts}, timeout=10)
+                            if ok_opt:
+                                supervisor_post("addons/self/restart", {}, timeout=10)
                     if not act:
                         log(f"[!] LICENSE LOCKED: Activate the device first (status={st}, client={cid})")
                     enforce_lock_state(act, opts)

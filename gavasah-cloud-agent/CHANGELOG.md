@@ -5,6 +5,13 @@ All notable changes to the **Gavasah Cloud Agent** Home Assistant Add-on will be
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-11-30
+
+### Added
+- **Zero-Touch Serial Number Auto-Provisioning**: When a dealer activates a device using its serial number in the Dealer Dashboard, Gavasah Cloud Agent automatically pulls its assigned `client_id`, `auth_key`, and tunnel ports, updates its add-on options, and restarts into active operation without manual bootstrap or `options.json` editing.
+
+---
+
 ## [1.5.0] - 2026-11-29
 
 ### Added

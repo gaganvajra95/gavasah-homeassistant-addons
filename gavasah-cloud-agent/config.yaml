@@ -1,5 +1,5 @@
 name: "Gavasah Cloud Agent"
-version: "1.5.0"
+version: "1.5.1"
 slug: "gavasah-cloud-agent"
 description: "AutoSSH Reverse Tunnel, Telemetry Heartbeat, Local Add-on Watchdog Panel, and Dealer Activation License Lock."
 url: "https://gavasah.com"
@@ -31,6 +31,7 @@ options:
   hub_host: "hub.gavasah.com"
   hub_ssh_port: 2222
   client_id: "testing-client1"
+  serial_number: ""
   auth_key: "gavasah-secret-token"
   remote_dashboard_port: 10010
   remote_ssh_port: 22010
@@ -47,6 +48,7 @@ schema:
   hub_host: str
   hub_ssh_port: int
   client_id: str
+  serial_number: str?
   auth_key: password
   remote_dashboard_port: int
   remote_ssh_port: int
