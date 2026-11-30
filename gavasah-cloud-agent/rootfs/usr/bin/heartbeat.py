@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.2"
+ADDON_VERSION = "1.5.3"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 60
 STABILIZATION_SEC = 300
@@ -139,9 +139,20 @@ def get_hardware_identity():
 
     fp_raw = f"{machine_id}|{data_disk}|{cid_val}|{primary_mac}"
     fp_hash = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()
+    local_ip = ""
+    try:
+        net2 = supervisor_get("network/info")
+        if isinstance(net2, dict):
+            for iface in net2.get("interfaces", []):
+                if iface.get("primary") and iface.get("ipv4", {}).get("address"):
+                    local_ip = str(iface["ipv4"]["address"][0]).split("/")[0]
+                    break
+    except Exception:
+        pass
     return {
         "mac_address": primary_mac,
         "mac_addresses": macs,
+        "local_ip": local_ip,
         "machine_id": machine_id,
         "data_disk": data_disk,
         "cid": cid_val,
@@ -241,6 +252,7 @@ def verify_device_activation(opts):
         "client_id": cid,
         "serial_number": sn_opt,
         "auth_key": sec,
+        "local_ip": hw.get("local_ip", ""),
         "mac_address": hw["mac_address"],
         "mac_addresses": hw["mac_addresses"],
         "hardware": hw
@@ -293,19 +305,41 @@ def verify_device_activation(opts):
                                 supervisor_post("addons/self/restart", {}, timeout=10)
                     if not act:
                         log(f"[!] LICENSE LOCKED: Activate the device first (status={st}, client={cid})")
-                        if d.get("revert_to_factory") and cid and cid != "factory-unclaimed":
-                            log(f"[FACTORY-REVERT] Client '{cid}' deleted from fleet — reverting to zero-touch factory standby (SN={sn_opt})...")
+                        if isinstance(d.get("factory_provision"), dict):
+                            fp = d["factory_provision"]
+                            f_sn = str(fp.get("serial_number") or "").strip()
+                            f_key = str(fp.get("auth_key") or "").strip()
+                            f_dp = int(fp.get("remote_dashboard_port") or 10001)
+                            f_sp = int(fp.get("remote_ssh_port") or 22001)
+                            if f_sn and (f_sn != sn_opt or (f_key and f_key != sec)):
+                                log(f"[FACTORY-INIT] Received factory serial {f_sn} from Hub! Saving options and restarting...")
+                                f_opts = dict(opts)
+                                f_opts["client_id"] = "factory-unclaimed"
+                                f_opts["serial_number"] = f_sn
+                                if f_key:
+                                    f_opts["auth_key"] = f_key
+                                f_opts["remote_dashboard_port"] = f_dp
+                                f_opts["remote_ssh_port"] = f_sp
+                                ok_f, _ = supervisor_post("addons/self/options", {"options": f_opts}, timeout=10)
+                                if ok_f:
+                                    supervisor_post("addons/self/restart", {}, timeout=10)
+                        elif d.get("revert_to_factory") and (cid != "factory-unclaimed" or (st == "not_activated" and sn_opt)):
+                            log(f"[FACTORY-REVERT] Reverting to zero-touch factory standby (status={st})...")
                             rev_opts = dict(opts)
                             rev_opts["client_id"] = "factory-unclaimed"
-                            if sn_opt:
+                            if st == "not_activated":
+                                rev_opts["serial_number"] = ""
+                            elif sn_opt:
                                 rev_opts["serial_number"] = sn_opt
-                            supervisor_post("addons/self/options", {"options": rev_opts}, timeout=10)
+                            ok_r, _ = supervisor_post("addons/self/options", {"options": rev_opts}, timeout=10)
                             for fpath in (UNMONITORED_CACHE_FILE, SELF_HEALING_CACHE_FILE):
                                 try:
                                     if os.path.exists(fpath):
                                         os.remove(fpath)
                                 except Exception:
                                     pass
+                            if ok_r:
+                                supervisor_post("addons/self/restart", {}, timeout=10)
                     enforce_lock_state(act, opts)
                     return dict(_activation_state)
         except Exception:

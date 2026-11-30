@@ -309,6 +309,8 @@ def check_and_bind_hardware(client_row, sent):
         bind['hardware_fingerprint'] = s_fp
     return False, (bind if bind else None)
 
+UNCLAIMED_CHECKINS = {}
+
 class KnxAlgProxyManager:
     """
     Autonomous KNXnet/IP Application Layer Gateway (ALG) Proxy for Remote ETS Programming.
@@ -8199,13 +8201,7 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                     appendLog(`Direct HTTP probe warning: ${probeErr.message} (Proceeding via browser-direct relay)`);
                 }
                 if (!userMac) {
-                    // Try to auto-derive a deterministic bench MAC if none specified
-                    const ipParts = ip.split('.');
-                    if (ipParts.length === 4) {
-                        const h1 = (parseInt(ipParts[2]) || 1).toString(16).padStart(2, '0').toUpperCase();
-                        const h2 = (parseInt(ipParts[3]) || 111).toString(16).padStart(2, '0').toUpperCase();
-                        macAddress = `02:50:41:${h1}:${h2}:${Math.floor(Math.random()*255).toString(16).padStart(2, '0').toUpperCase()}`;
-                    }
+                    macAddress = '';
                 }
 
                 setStep(prefix, 'probe', `Discovered MAC: ${macAddress}`, true);
@@ -8251,6 +8247,11 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                 }
 
                 const assignedSn = initData.serial_number;
+                if (initData.mac_address) {
+                    macAddress = initData.mac_address;
+                    setStep(prefix, 'probe', `Discovered MAC: ${macAddress}`, true);
+                    appendLog(`Verified real hardware MAC from gateway check-in: ${macAddress}`);
+                }
                 setStep(prefix, 'register', `SN: ${assignedSn}`, true);
                 appendLog(`Issued cryptographically random 12-char serial: ${assignedSn}`);
                 appendLog(`Assigned Dashboard Port: ${initData.dashboard_port}, SSH Port: ${initData.ssh_port}`);
@@ -14413,7 +14414,18 @@ PersistentKeepalive = 25
             raw_body = self.read_request_body()
             body = json.loads(raw_body) if raw_body else {}
             device_ip = body.get('device_ip', '192.168.1.111').strip()
-            mac_address = (body.get('mac_address') or '4E:5B:1C:0E:EF:8D').strip().upper()
+            raw_mac_in = (body.get('mac_address') or '').strip().upper()
+            if not raw_mac_in:
+                # Auto-resolve real hardware MAC from live unclaimed gateway check-ins matching device_ip (or latest unclaimed)
+                matched_uc = None
+                for uc in sorted(UNCLAIMED_CHECKINS.values(), key=lambda x: x.get('ts', 0), reverse=True):
+                    if uc.get('local_ip') == device_ip or not matched_uc:
+                        matched_uc = uc
+                        if uc.get('local_ip') == device_ip:
+                            break
+                mac_address = (matched_uc.get('mac_address') if matched_uc else '') or '4E:5B:1C:0E:EF:8D'
+            else:
+                mac_address = raw_mac_in
             device_type = body.get('device_type', 'standard')
             if device_type == 'knx_ip':
                 model = body.get('model', 'GAVASAH-GW-01')
@@ -15876,20 +15888,45 @@ PersistentKeepalive = 25
                     conn.close()
 
                 if not row:
+                    hw_p = body.get('hardware') if isinstance(body.get('hardware'), dict) else {}
+                    if mac_q and mac_q not in ('UNKNOWN', 'NONE', 'NULL', ''):
+                        UNCLAIMED_CHECKINS[mac_q] = {
+                            'mac_address': mac_q,
+                            'local_ip': str(body.get('local_ip') or hw_p.get('local_ip') or '').strip(),
+                            'machine_id': str(hw_p.get('machine_id') or '').strip(),
+                            'data_disk': str(hw_p.get('data_disk') or '').strip(),
+                            'ts': int(time.time())
+                        }
                     in_pool = False
-                    if serial_num:
-                        with DB_LOCK:
-                            c2 = get_db_connection()
-                            g_row = c2.execute("SELECT status FROM gateway_devices WHERE UPPER(serial_number) = UPPER(?)", (serial_num,)).fetchone()
-                            c2.close()
-                            in_pool = bool(g_row)
-                    self.send_json(200, {
+                    factory_prov = None
+                    with DB_LOCK:
+                        c2 = get_db_connection()
+                        g_row = None
+                        if serial_num:
+                            g_row = c2.execute("SELECT serial_number, auth_secret, dashboard_port, ssh_port, status FROM gateway_devices WHERE UPPER(serial_number) = UPPER(?)", (serial_num,)).fetchone()
+                        elif mac_q and mac_q not in ('UNKNOWN', 'NONE', 'NULL', ''):
+                            g_row = c2.execute("SELECT serial_number, auth_secret, dashboard_port, ssh_port, status FROM gateway_devices WHERE UPPER(mac_address) = UPPER(?) AND status = 'available' ORDER BY initiated_at DESC LIMIT 1", (mac_q,)).fetchone()
+                        c2.close()
+                        if g_row:
+                            in_pool = True
+                            gd = dict(g_row)
+                            if (not serial_num) or (serial_num == gd['serial_number'] and secret != gd.get('auth_secret')):
+                                factory_prov = {
+                                    'serial_number': gd['serial_number'],
+                                    'auth_key': gd.get('auth_secret', ''),
+                                    'remote_dashboard_port': int(gd.get('dashboard_port') or 10001),
+                                    'remote_ssh_port': int(gd.get('ssh_port') or 22001)
+                                }
+                    resp_nf = {
                         'ok': True,
                         'activated': False,
                         'status': 'available_unactivated' if in_pool else 'not_activated',
                         'revert_to_factory': True,
                         'message': 'Activate the device first'
-                    })
+                    }
+                    if factory_prov:
+                        resp_nf['factory_provision'] = factory_prov
+                    self.send_json(200, resp_nf)
                     return
 
                 client = dict(row)
