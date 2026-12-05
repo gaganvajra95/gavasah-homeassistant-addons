@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.9] - 2026-12-06
+### Added
+- Reported all non-system Home Assistant integrations (`core_integrations`) to Dealer Hub combining Core entry state and live LAN reachability from `auto_ip_manager` (detecting offline LAN devices even when HA Core still reports `loaded`).
+
+### Changed
+- Enforced strict edge-level mute privacy: any muted subsystem, Z2M instance, domain, or config entry is omitted completely from outgoing HTTP heartbeats, MQTT telemetry/events, and Self-Healing payloads.
+- Updated `update_addon` and `update_all` handlers to discover the `update.*gavasah*` Core entity dynamically and upgrade cleanly to the latest release.
+
 ## [1.5.8] - 2026-12-06
 ### Changed
 - Grouped items under **Other Integrations & Devices** in the **Auto Healing & Alerts** tab by integration domain (`ESPHome`, `Broadlink`, `WiZ`, `ONVIF`, etc.).

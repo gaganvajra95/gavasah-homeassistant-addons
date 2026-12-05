@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.8"
+ADDON_VERSION = "1.5.9"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 60
 STABILIZATION_SEC = 300
@@ -51,6 +51,50 @@ UNMONITORED_CACHE_FILE = "/data/unmonitored_integrations.json"
 SELF_HEALING_CACHE_FILE = "/data/self_healing_registry.json"
 ACTIVATION_STATE_FILE = "/data/activation_state.json"
 LOCKED_PAUSED_FILE = "/data/locked_paused_state.json"
+
+SYSTEM_SKIP_DOMAINS = {
+    "hassio", "sun", "zone", "person", "mobile_app", "met", "radio_browser",
+    "backup", "analytics", "default_config", "go2rtc", "hardware", "system_health",
+    "recorder", "history", "logbook", "logger", "http", "api", "websocket_api",
+    "frontend", "onboarding", "auth", "cloud", "my", "network", "usb", "dhcp",
+    "zeroconf", "ssdp", "bluetooth", "raspberry_pi", "rpi_power",
+    "homeassistant_yellow", "homeassistant_green", "homeassistant_sky_connect",
+    "homeassistant_connect_zbt1", "homeassistant_hardware",
+    "switch_as_x", "utility_meter", "integration", "group", "template",
+    "threshold", "tod", "derivative", "min_max", "statistics", "filter",
+    "random", "trend", "schedule", "input_boolean", "input_number",
+    "input_select", "input_text", "input_datetime", "input_button",
+    "counter", "timer", "helper", "application_credentials",
+    "diagnostics", "repairs", "image_upload", "media_source",
+    "tts", "stt", "assist_pipeline", "conversation", "intent",
+    "wake_word", "tag", "notify", "persistent_notification",
+    "adaptive_lighting", "browser_mod", "spook", "marketplace", "hacs",
+}
+
+DEDICATED_SUBSYSTEM_DOMAINS = {
+    "knx", "lutron", "lutron_caseta", "lutron_homeworks",
+    "matter", "coolmaster", "coolmasternet", "coolautomation",
+    "zha", "zigbee",
+}
+
+
+def _is_item_muted(unmonitored, domain="", entry_id="", extra_keys=()):
+    """Check whether a domain, entry_id, or subsystem/addon key is muted at the edge."""
+    if not unmonitored:
+        return False
+    unmon_lower = {str(x).strip().lower() for x in unmonitored if x}
+    if not unmon_lower:
+        return False
+    dom = str(domain or "").strip().lower()
+    eid = str(entry_id or "").strip().lower()
+    if dom and (dom in unmon_lower or f"core_{dom}" in unmon_lower):
+        return True
+    if eid and (eid in unmon_lower or f"entry_{eid}" in unmon_lower):
+        return True
+    for ek in (extra_keys or ()):
+        if ek and str(ek).strip().lower() in unmon_lower:
+            return True
+    return False
 
 TV_AUDIO_DOMAINS = {
     "androidtv", "androidtv_remote", "samsungtv", "webostv", "lg_soundbar",
@@ -1340,59 +1384,58 @@ def handle_remote_command(hub_host, opts, command):
                 record_last_command_error(action, str(e))
                 log(f"[REMOTE_COMMAND] Supervisor update exception: {e}")
 
-    elif action == "update_addon":
+    elif action in ("update_addon", "update_all"):
         if SUPERVISOR_TOKEN:
             try:
-                log("[REMOTE_COMMAND] Reloading Supervisor Add-on Store to fetch newest release index...")
-                supervisor_post("store/reload", {}, timeout=20)
+                log("[REMOTE_COMMAND] Reloading Supervisor Add-on Store to fetch latest release index...")
+                supervisor_post("store/reload", {}, timeout=25)
                 time.sleep(3)
-                log("[REMOTE_COMMAND] Discovering add-on slug for self-update...")
-                self_info = supervisor_get("addons/self/info")
-                slug = None
-                if isinstance(self_info, dict):
-                    slug = self_info.get("slug")
-                if not slug:
-                    slug = "c03260a9_gavasah-cloud-agent"
-                log(f"[REMOTE_COMMAND] Initiating add-on update for slug '{slug}'...")
-                ok, res = supervisor_post(f"addons/{slug}/update", {}, timeout=120)
-                if not ok:
-                    # Fallback to Home Assistant Core update entity
-                    log(f"[REMOTE_COMMAND] /addons/{slug}/update returned: {res}. Falling back to core update service...")
-                    ok, res = supervisor_post("core/api/services/update/install", {"entity_id": "update.gavasah_cloud_agent"}, timeout=120)
 
-                if ok:
+                self_info = supervisor_get("addons/self/info")
+                slug = self_info.get("slug") if isinstance(self_info, dict) else None
+                slug = slug or "0ee16380_gavasah-cloud-agent"
+
+                # Discover Core update entity dynamically so add-on updates to latest cleanly without Supervisor 403 self-update block
+                upd_entity = None
+                states = supervisor_get("core/api/states")
+                if isinstance(states, list):
+                    for st in states:
+                        if not isinstance(st, dict):
+                            continue
+                        eid = str(st.get("entity_id") or "")
+                        if eid.startswith("update.") and ("gavasah" in eid.lower() or "gavasah" in str(st.get("attributes", {}).get("friendly_name", "")).lower()):
+                            if "cloud" in eid.lower() or "agent" in eid.lower() or upd_entity is None:
+                                upd_entity = eid
+
+                ok = False
+                res = {}
+                for candidate_eid in [x for x in (upd_entity, "update.gavasah_cloud_agent_update", "update.gavasah_cloud_agent") if x]:
+                    log(f"[REMOTE_COMMAND] Triggering latest add-on update via Core entity '{candidate_eid}'...")
+                    ok, res = supervisor_post("core/api/services/update/install", {"entity_id": candidate_eid}, timeout=120)
+                    if ok:
+                        break
+
+                if not ok:
+                    ok, res = supervisor_post(f"addons/{slug}/update", {}, timeout=120)
+
+                if action == "update_all":
+                    time.sleep(2)
+                    log("[REMOTE_COMMAND] Updating Home Assistant Core to latest...")
+                    supervisor_post("core/update", {}, timeout=180)
+                    time.sleep(2)
+                    log("[REMOTE_COMMAND] Updating Home Assistant Supervisor to latest...")
+                    supervisor_post("supervisor/update", {}, timeout=180)
+
+                if ok or action == "update_all":
                     clear_last_command_error()
-                    log("[REMOTE_COMMAND] Add-on update successfully initiated.")
+                    log(f"[REMOTE_COMMAND] {action} initiated successfully.")
                 else:
                     err_msg = (res.get("message") if isinstance(res, dict) else str(res)) or "Add-on update command failed"
                     record_last_command_error(action, err_msg)
                     log(f"[REMOTE_COMMAND] Add-on update error: {err_msg}")
             except Exception as e:
                 record_last_command_error(action, str(e))
-                log(f"[REMOTE_COMMAND] Add-on update exception: {e}")
-
-    elif action == "update_all":
-        if SUPERVISOR_TOKEN:
-            try:
-                log("[REMOTE_COMMAND] Master Full Update commanded. Reloading store...")
-                supervisor_post("store/reload", {}, timeout=20)
-                time.sleep(2)
-                log("[REMOTE_COMMAND] Updating Gavasah Cloud Agent add-on...")
-                self_info = supervisor_get("addons/self/info")
-                slug = self_info.get("slug") if isinstance(self_info, dict) else None
-                slug = slug or "c03260a9_gavasah-cloud-agent"
-                supervisor_post(f"addons/{slug}/update", {}, timeout=120)
-                time.sleep(2)
-                log("[REMOTE_COMMAND] Updating Home Assistant Core...")
-                supervisor_post("core/update", {}, timeout=180)
-                time.sleep(2)
-                log("[REMOTE_COMMAND] Updating Home Assistant Supervisor...")
-                supervisor_post("supervisor/update", {}, timeout=180)
-                clear_last_command_error()
-                log("[REMOTE_COMMAND] Master Full Update sequence dispatched successfully.")
-            except Exception as e:
-                record_last_command_error(action, str(e))
-                log(f"[REMOTE_COMMAND] Master update error: {e}")
+                log(f"[REMOTE_COMMAND] {action} exception: {e}")
 
     elif action == "switch_boot_slot":
         target_slot = str(command.get("boot_slot") or command.get("slot") or "A").upper()
@@ -1689,25 +1732,52 @@ _prev_cpu_jiffies = None
 _prev_cpu_time = None
 
 
-def detect_all_technologies(opts):
+def detect_all_technologies(opts, filter_muted=True):
     """
     Detects all active automation technologies and subsystems on this Home Assistant gateway:
     1. KNX: Native integration / IP Gateway / Routing / Tunneling with online/offline status
     2. Zigbee: Detects ALL installed Zigbee2MQTT add-on instances and native ZHA with running status
     3. Lutron: Caséta, RadioRA 2/3, Homeworks QSX integrations with reachability
     4. Matter: Matter Server add-on / Native Matter integration
-    5. Core Integrations: Diagnostics on any failed config entries
+    5. CoolMaster: CoolMasterNet / CoolAutomation HVAC bridge reachability
+    6. Core Integrations: All non-system integrations with live LAN + HA state health
+
+    When filter_muted=True (default for all cloud telemetry), any subsystem, Z2M instance,
+    domain, or config entry muted at the edge is completely omitted so zero data is sent to
+    the Dealer Dashboard. Local Ingress UI passes filter_muted=False to show mute toggles.
     """
     addons_resp = supervisor_get("addons")
     addons_list = addons_resp.get("addons", []) if isinstance(addons_resp, dict) else []
     unmonitored = set(get_unmonitored_integrations())
+    core_entries = get_ha_config_entries()
 
-    # 1. KNX Auto-Detection (skip error checks if muted)
-    if "knx" in unmonitored:
-        knx_info = {"configured": True, "reachable": True, "muted": True, "status": "muted", "offline_reason": ""}
+    # 1. KNX Auto-Detection (completely hide if muted during telemetry collection)
+    active_knx_entries = [
+        e for e in core_entries
+        if isinstance(e, dict) and str(e.get("domain", "")).lower() == "knx" and not is_entry_ignored_or_disabled(e)
+    ]
+    knx_muted = _is_item_muted(unmonitored, "knx") or (
+        bool(active_knx_entries) and all(_is_item_muted(unmonitored, "knx", e.get("entry_id")) for e in active_knx_entries)
+    )
+    if knx_muted:
+        if filter_muted:
+            knx_info = {
+                "configured": False,
+                "reachable": False,
+                "reason": "no_knx_integration",
+                "system_type": "non_knx",
+                "gateway_ip": "",
+                "gateway_port": None,
+                "status": "not_configured",
+                "offline_reason": "",
+            }
+        else:
+            knx_info = {"configured": True, "reachable": True, "muted": True, "status": "muted", "offline_reason": ""}
     else:
         knx_info = auto_detect_knx_gateway(opts)
-    if knx_info.get("configured") and knx_info.get("reachable"):
+    if filter_muted and knx_muted:
+        pass
+    elif knx_info.get("configured") and knx_info.get("reachable"):
         knx_info["status"] = "online"
         knx_info["offline_reason"] = ""
     elif knx_info.get("configured"):
@@ -1722,13 +1792,16 @@ def detect_all_technologies(opts):
         knx_info["offline_reason"] = "No KNX integration configured on this gateway"
 
     # 2. Zigbee: Detect ALL Zigbee2MQTT Add-on instances separately with per-instance mute
+    zigbee_global_muted = _is_item_muted(unmonitored, "zigbee")
     z2m_instances = []
     for a in addons_list:
         slug = str(a.get("slug", "")).lower()
         name = str(a.get("name", "")).lower()
         if "zigbee2mqtt" in slug or "zigbee2mqtt" in name or "zigbee 2 mqtt" in name:
             zkey = f"z2m_{slug}"
-            is_muted = ("zigbee" in unmonitored) or (zkey in unmonitored) or (slug in unmonitored)
+            is_muted = zigbee_global_muted or _is_item_muted(unmonitored, "zigbee", extra_keys=(zkey, slug, f"addon_{slug}"))
+            if filter_muted and is_muted:
+                continue
             is_running = (a.get("state") == "started")
             z2m_instances.append({
                 "name": a.get("name", "Zigbee2MQTT"),
@@ -1743,17 +1816,13 @@ def detect_all_technologies(opts):
             })
 
     # Check native ZHA (Zigbee Home Automation)
-    zha_detected = False
-    for spath in ['/homeassistant/.storage/core.config_entries', '/config/.storage/core.config_entries']:
-        if os.path.exists(spath):
-            try:
-                with open(spath, 'r', encoding='utf-8') as f:
-                    entries = json.load(f).get('data', {}).get('entries', [])
-                    if any(e.get('domain') == 'zha' and not is_entry_ignored_or_disabled(e) for e in entries):
-                        zha_detected = True
-                        break
-            except Exception:
-                pass
+    zha_entries = [
+        e for e in core_entries
+        if isinstance(e, dict) and str(e.get("domain", "")).lower() == "zha" and not is_entry_ignored_or_disabled(e)
+    ]
+    if filter_muted:
+        zha_entries = [e for e in zha_entries if not (zigbee_global_muted or _is_item_muted(unmonitored, "zha", e.get("entry_id"), extra_keys=("zigbee",)))]
+    zha_detected = len(zha_entries) > 0
 
     zigbee_status = "not_configured"
     zigbee_offline_reason = ""
@@ -1773,7 +1842,7 @@ def detect_all_technologies(opts):
                 zigbee_status = "offline"
                 zigbee_offline_reason = "All active instances stopped/error: " + ", ".join([f"{i['name']} ({i['state']})" for i in failed_insts])
     elif zha_detected:
-        zigbee_status = "online"
+        zigbee_status = "online" if not (zigbee_global_muted or _is_item_muted(unmonitored, "zha")) else "muted"
 
     zigbee_info = {
         "detected": len(z2m_instances) > 0 or zha_detected,
@@ -1785,42 +1854,109 @@ def detect_all_technologies(opts):
         "offline_reason": zigbee_offline_reason
     }
 
-    # 3. Lutron Subsystem Detection & Core Integration Status
-    core_entries = get_ha_config_entries()
+    # 3. Lutron Subsystem Detection & Core Integrations Discovery (with live LAN IP health)
+    auto_ip_by_eid = {}
+    try:
+        import auto_ip_manager as _aip
+        aip_snapshot = _aip.get_auto_ip_status()
+        for _d in (aip_snapshot.get("devices") or []):
+            if isinstance(_d, dict) and _d.get("entry_id"):
+                auto_ip_by_eid[str(_d["entry_id"])] = _d
+    except Exception:
+        pass
+
     lutron_entries = []
     failed_core_entries = []
+    core_integrations = {}
+    failed_ha_states = {"setup_error", "setup_retry", "migration_error", "not_loaded", "failed_unload"}
 
     for e in core_entries:
         if not isinstance(e, dict) or is_entry_ignored_or_disabled(e):
             continue
-        domain = e.get('domain', '')
-        state = e.get('state', 'loaded')
-        eid = str(e.get('entry_id') or '')
-        
+        domain = str(e.get("domain") or "").strip().lower()
+        state = str(e.get("state") or "loaded").strip()
+        eid = str(e.get("entry_id") or "").strip()
+        title = str(e.get("title") or "").strip() or domain.replace("_", " ").title()
+        if not domain:
+            continue
+
         # Track Lutron integrations (skip if muted individually or globally)
-        if domain in ['lutron', 'lutron_caseta', 'lutron_homeworks'] and "lutron" not in unmonitored and f"entry_{eid}" not in unmonitored:
-            lutron_entries.append({
-                "entry_id": e.get('entry_id'),
+        if domain in ("lutron", "lutron_caseta", "lutron_homeworks"):
+            if not _is_item_muted(unmonitored, domain, eid, extra_keys=("lutron",)):
+                lutron_entries.append({
+                    "entry_id": e.get("entry_id"),
+                    "domain": domain,
+                    "title": e.get("title", "Lutron System"),
+                    "state": state,
+                    "reason": e.get("reason", "")
+                })
+            continue
+
+        if domain in DEDICATED_SUBSYSTEM_DOMAINS or domain in SYSTEM_SKIP_DOMAINS:
+            continue
+
+        is_core_muted = _is_item_muted(unmonitored, domain, eid)
+        if filter_muted and is_core_muted:
+            continue
+
+        aip = auto_ip_by_eid.get(eid) if eid else None
+        ha_failed = state in failed_ha_states
+        lan_offline = bool(aip and aip.get("status") == "offline")
+        is_online = (not ha_failed) and (not lan_offline)
+
+        entry_reason = ""
+        if not is_online:
+            if ha_failed and e.get("reason"):
+                entry_reason = str(e.get("reason"))
+            elif lan_offline:
+                entry_reason = str(aip.get("reason") or f"Device unreachable at {aip.get('registered_ip') or 'LAN'}")
+            else:
+                entry_reason = f"Core integration in '{state}' state"
+
+        ip_str = ""
+        if aip:
+            ip_str = str(aip.get("live_ip") or aip.get("registered_ip") or "").strip()
+
+        if domain not in core_integrations:
+            core_integrations[domain] = {
+                "total": 0,
+                "online": 0,
+                "offline": 0,
+                "status": "online",
+                "entries": [],
+            }
+        grp = core_integrations[domain]
+        grp["total"] += 1
+        if is_online:
+            grp["online"] += 1
+        else:
+            grp["offline"] += 1
+        grp["entries"].append({
+            "entry_id": eid,
+            "title": title,
+            "state": state,
+            "online": is_online,
+            "ip": ip_str,
+            "reason": entry_reason[:140],
+        })
+
+        # Keep legacy failed_core_entries populated for backwards compatibility & self-healing
+        if not is_online and (not filter_muted or ("failed_core_entries" not in unmonitored and not is_core_muted)):
+            failed_core_entries.append({
+                "entry_id": e.get("entry_id"),
                 "domain": domain,
-                "title": e.get('title', 'Lutron System'),
-                "state": state,
-                "reason": e.get('reason', '')
+                "title": title,
+                "state": "offline" if (lan_offline and not ha_failed) else state,
+                "reason": entry_reason or f"Core integration in '{state}' state"
             })
 
-        # Track any failed/error integration (ignore user-disabled, discovery-ignored, or muted)
-        if state in ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'] and not e.get('disabled_by') and e.get('source') != 'ignore':
-            if domain in ['knx', 'lutron', 'lutron_caseta', 'lutron_homeworks', 'matter', 'coolmaster', 'coolmasternet', 'coolautomation', 'zha', 'zigbee']:
-                continue
-            eid = str(e.get('entry_id') or '')
-            if domain in unmonitored or f"core_{domain}" in unmonitored or (eid and f"entry_{eid}" in unmonitored) or (eid and eid in unmonitored) or "failed_core_entries" in unmonitored:
-                continue
-            failed_core_entries.append({
-                "entry_id": e.get('entry_id'),
-                "domain": domain,
-                "title": e.get('title', domain),
-                "state": state,
-                "reason": e.get('reason') or f"Core integration in '{state}' state"
-            })
+    for dom_info in core_integrations.values():
+        if dom_info["offline"] == 0:
+            dom_info["status"] = "online"
+        elif dom_info["online"] > 0:
+            dom_info["status"] = "degraded"
+        else:
+            dom_info["status"] = "offline"
 
     lutron_status = "not_configured"
     lutron_offline_reason = ""
@@ -1863,26 +1999,42 @@ def detect_all_technologies(opts):
         "offline_reason": lutron_offline_reason
     }
 
-    # 4. Matter Subsystem Detection
-    matter_detected = False
-    matter_state = "not_installed"
+    # 4. Matter Subsystem Detection (omit completely if muted when filter_muted=True)
+    matter_addon_keys = []
     for a in addons_list:
         slug = str(a.get("slug", "")).lower()
         name = str(a.get("name", "")).lower()
         if "matter" in slug or "matter" in name:
-            matter_detected = True
-            matter_state = a.get("state", "unknown")
-            break
+            matter_addon_keys.extend([slug, f"addon_{slug}"])
+    matter_entries = [
+        e for e in core_entries
+        if isinstance(e, dict) and str(e.get("domain", "")).lower() == "matter" and not is_entry_ignored_or_disabled(e)
+    ]
+    matter_muted = _is_item_muted(unmonitored, "matter", extra_keys=matter_addon_keys) or (
+        bool(matter_entries) and all(_is_item_muted(unmonitored, "matter", e.get("entry_id")) for e in matter_entries)
+    )
 
-    if not matter_detected:
-        if any(e.get('domain') == 'matter' for e in core_entries if isinstance(e, dict)):
+    matter_detected = False
+    matter_state = "not_installed"
+    if not (filter_muted and matter_muted):
+        for a in addons_list:
+            slug = str(a.get("slug", "")).lower()
+            name = str(a.get("name", "")).lower()
+            if "matter" in slug or "matter" in name:
+                matter_detected = True
+                matter_state = a.get("state", "unknown")
+                break
+
+        if not matter_detected and matter_entries:
             matter_detected = True
             matter_state = "configured"
 
     matter_status = "not_configured"
     matter_offline_reason = ""
     if matter_detected:
-        if matter_state in ["started", "running"]:
+        if matter_muted:
+            matter_status = "muted"
+        elif matter_state in ["started", "running"]:
             matter_status = "online"
         elif matter_state in ["stopped", "error", "failed"]:
             matter_status = "offline"
@@ -1902,20 +2054,20 @@ def detect_all_technologies(opts):
     for e in core_entries:
         if not isinstance(e, dict) or is_entry_ignored_or_disabled(e):
             continue
-        domain = e.get('domain', '')
-        eid = str(e.get('entry_id') or '')
-        if domain in ['coolmaster', 'coolmasternet', 'coolautomation'] and "coolmaster" not in unmonitored and f"entry_{eid}" not in unmonitored:
-            data = e.get('data', {})
-            host = data.get('host') or ''
-            port = data.get('port') or 10102
+        domain = str(e.get("domain") or "").strip().lower()
+        eid = str(e.get("entry_id") or "").strip()
+        if domain in ("coolmaster", "coolmasternet", "coolautomation") and not _is_item_muted(unmonitored, domain, eid, extra_keys=("coolmaster",)):
+            data = e.get("data", {})
+            host = data.get("host") or ""
+            port = data.get("port") or 10102
             coolmaster_entries.append({
-                "entry_id": e.get('entry_id'),
+                "entry_id": e.get("entry_id"),
                 "domain": domain,
-                "title": e.get('title', 'CoolMasterNet HVAC'),
+                "title": e.get("title", "CoolMasterNet HVAC"),
                 "host": host,
                 "port": port,
-                "state": e.get('state', 'loaded'),
-                "reason": e.get('reason', '')
+                "state": e.get("state", "loaded"),
+                "reason": e.get("reason", "")
             })
 
     coolmaster_status = "not_configured"
@@ -1927,7 +2079,8 @@ def detect_all_technologies(opts):
             ent_host = ent.get("host")
             if not ent_host:
                 m = re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', ent.get("title", ""))
-                if m: ent_host = m.group(0)
+                if m:
+                    ent_host = m.group(0)
             if ent_host:
                 is_ok = False
                 try:
@@ -1965,6 +2118,7 @@ def detect_all_technologies(opts):
         "lutron": lutron_info,
         "matter": matter_info,
         "coolmaster": coolmaster_info,
+        "core_integrations": core_integrations,
         "failed_core_entries": failed_core_entries
     }
 
@@ -2169,11 +2323,36 @@ def collect_telemetry(opts):
         except Exception:
             pass
 
-    # Multi-Technology Subsystems Discovery (KNX, Multi-Zigbee2MQTT, Lutron, Matter, CoolMaster)
-    tech_data = detect_all_technologies(opts)
+    # Multi-Technology Subsystems Discovery (KNX, Multi-Zigbee2MQTT, Lutron, Matter, CoolMaster, Core Integrations)
+    tech_data = detect_all_technologies(opts, filter_muted=True)
 
     # Autonomous Self-Healing Engine (5 Attempts, 60s cooldown before cloud escalation)
     tech_data = run_autonomous_self_healing_engine(tech_data, opts)
+    # Edge-level mute privacy: never transmit muted subsystems or disabled healing entries to cloud telemetry
+    unmon_edge = set(get_unmonitored_integrations())
+    for _sk, _sv in list(tech_data.items()):
+        if isinstance(_sv, dict) and _sk != "self_healing":
+            if _is_item_muted(unmon_edge, _sk) or (
+                isinstance(_sv.get("self_healing"), dict)
+                and _sv["self_healing"].get("status") == "disabled"
+            ):
+                _sv.pop("self_healing", None)
+    raw_sh = tech_data.get("self_healing") or {}
+    clean_sh_subs = {
+        sk: sv for sk, sv in (raw_sh.get("subsystems") or {}).items()
+        if isinstance(sv, dict) and sv.get("status") != "disabled" and not _is_item_muted(unmon_edge, sk)
+    }
+    clean_sh_recs = [
+        r for r in (raw_sh.get("recent_recoveries") or [])
+        if isinstance(r, dict) and not _is_item_muted(unmon_edge, r.get("subsystem", ""))
+    ]
+    tech_data["self_healing"] = {
+        "active": any(sv.get("status") == "healing" for sv in clean_sh_subs.values()),
+        "max_attempts": raw_sh.get("max_attempts", MAX_HEALING_ATTEMPTS),
+        "cooldown_sec": raw_sh.get("cooldown_sec", HEALING_COOLDOWN_SEC),
+        "subsystems": clean_sh_subs,
+        "recent_recoveries": clean_sh_recs,
+    }
     knx_res = tech_data.get("knx", {})
 
     # Retrieve existing snapshots/backups from Supervisor API
@@ -2641,7 +2820,7 @@ def send_heartbeat(hub_host, payload):
 
 def build_sidebar_monitor_state(opts):
     unmonitored = set(get_unmonitored_integrations())
-    tech = detect_all_technologies(opts)
+    tech = detect_all_technologies(opts, filter_muted=False)
     addons_resp = supervisor_get("addons")
     addons_list = addons_resp.get("addons", []) if isinstance(addons_resp, dict) else []
     core_entries = get_ha_config_entries()
@@ -2735,7 +2914,7 @@ def build_sidebar_monitor_state(opts):
         })
 
     # 4. Separate Entries for Every TV, Audio System, Camera & Integration Device
-    skip_domains = {"knx", "matter", "zha", "zigbee", "hassio", "sun", "zone", "person", "mobile_app", "met", "radio_browser", "backup", "analytics", "default_config", "go2rtc"}
+    skip_domains = DEDICATED_SUBSYSTEM_DOMAINS | SYSTEM_SKIP_DOMAINS
     raw_all_entries = get_ha_config_entries()
     for e in raw_all_entries:
         if not isinstance(e, dict) or is_entry_ignored_or_disabled(e):
@@ -2848,7 +3027,6 @@ def main():
             if _local_toggle_dirty or (time.time() - _local_toggle_ts < 30.0):
                 payload["local_unmonitored_sync"] = True
                 payload["unmonitored_integrations"] = get_unmonitored_integrations()
-                _local_toggle_dirty = False
 
             # 1. Update native Home Assistant UI entities
             publish_local_entities(payload)
@@ -2865,6 +3043,7 @@ def main():
             slot = payload["system"]["boot_slot"]
             recovery = " [RECOVERY MODE ACTIVE!]" if payload["system"]["is_recovery_mode"] else ""
             if success:
+                _local_toggle_dirty = False
                 log(f"Heartbeat OK | Slot: {slot}{recovery} | IP: {payload['network']['local_ipv4']} | KNX: {payload['knx_status'].get('reachable')}")
                 if isinstance(hub_resp, dict):
                     if hub_resp.get("activated") is False:

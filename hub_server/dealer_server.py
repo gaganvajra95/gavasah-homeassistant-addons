@@ -214,6 +214,173 @@ def allocate_ets_port(client_id, target_ip='127.0.0.1', target_port=3671, target
             conn.close()
             raise e
 
+def _is_entry_ignored_obj(e):
+    if not isinstance(e, dict):
+        return True
+    if str(e.get('source', '')).strip().lower() == 'ignore':
+        return True
+    if str(e.get('state', '')).strip().lower() == 'ignored':
+        return True
+    if e.get('disabled_by'):
+        return True
+    return False
+
+
+def _is_hub_item_muted(unmon_set, domain="", entry_id="", extra_keys=()):
+    if not unmon_set:
+        return False
+    dom = str(domain or '').strip().lower()
+    eid = str(entry_id or '').strip().lower()
+    if dom and (dom in unmon_set or f"core_{dom}" in unmon_set):
+        return True
+    if eid and (eid in unmon_set or f"entry_{eid}" in unmon_set):
+        return True
+    for ek in (extra_keys or ()):
+        if ek and str(ek).strip().lower() in unmon_set:
+            return True
+    return False
+
+
+def prune_muted_telemetry(tech_dict, knx_dict, unmon_list):
+    """Strip any edge/hub-muted subsystem, Z2M instance, domain, or entry from stored telemetry."""
+    unmon_set = {str(x).strip().lower() for x in (unmon_list or []) if str(x).strip()}
+    if not isinstance(knx_dict, dict):
+        knx_dict = {}
+    if not isinstance(tech_dict, dict):
+        tech_dict = {}
+
+    if _is_hub_item_muted(unmon_set, 'knx'):
+        knx_dict = {
+            'configured': False,
+            'reachable': False,
+            'reason': 'no_knx_integration',
+            'gateway_ip': None,
+            'gateway_port': None,
+        }
+        if 'knx' in tech_dict:
+            tech_dict['knx'] = dict(knx_dict)
+
+    if 'zigbee' in tech_dict and isinstance(tech_dict['zigbee'], dict):
+        z = tech_dict['zigbee']
+        if _is_hub_item_muted(unmon_set, 'zigbee'):
+            tech_dict['zigbee'] = {
+                'detected': False, 'type': 'None', 'count': 0,
+                'instances': [], 'zha_detected': False,
+                'status': 'not_configured', 'offline_reason': '',
+            }
+        else:
+            raw_inst = z.get('instances') or []
+            clean_inst = [
+                i for i in raw_inst
+                if isinstance(i, dict) and not i.get('muted') and not _is_hub_item_muted(
+                    unmon_set, 'zigbee',
+                    extra_keys=(
+                        i.get('key'),
+                        i.get('slug'),
+                        f"z2m_{str(i.get('slug', '')).lower()}" if i.get('slug') else '',
+                        f"addon_{str(i.get('slug', '')).lower()}" if i.get('slug') else '',
+                    ),
+                )
+            ]
+            zha_det = bool(z.get('zha_detected')) and not _is_hub_item_muted(unmon_set, 'zha', extra_keys=('zigbee',))
+            z['instances'] = clean_inst
+            z['count'] = len(clean_inst)
+            z['zha_detected'] = zha_det
+            z['detected'] = bool(clean_inst or zha_det)
+            if clean_inst:
+                running = [i for i in clean_inst if i.get('running') or i.get('state') == 'started']
+                z['status'] = 'online' if len(running) == len(clean_inst) else ('degraded' if running else 'offline')
+            elif zha_det:
+                z['status'] = 'online'
+            else:
+                z['status'] = 'not_configured'
+                z['type'] = 'None'
+                z['offline_reason'] = ''
+
+    if 'matter' in tech_dict and isinstance(tech_dict['matter'], dict):
+        if _is_hub_item_muted(unmon_set, 'matter'):
+            tech_dict['matter'] = {
+                'detected': False, 'state': 'not_installed',
+                'status': 'not_configured', 'offline_reason': '',
+            }
+
+    if 'lutron' in tech_dict and isinstance(tech_dict['lutron'], dict):
+        lut_clean = [
+            e for e in (tech_dict['lutron'].get('entries') or [])
+            if not _is_entry_ignored_obj(e) and not _is_hub_item_muted(unmon_set, e.get('domain'), e.get('entry_id'), ('lutron',))
+        ]
+        tech_dict['lutron']['entries'] = lut_clean
+        if not lut_clean:
+            tech_dict['lutron']['detected'] = False
+            tech_dict['lutron']['status'] = 'not_configured'
+            tech_dict['lutron']['offline_reason'] = ''
+        else:
+            all_ok = all(e.get('state') == 'loaded' or e.get('online') is True for e in lut_clean)
+            any_ok = any(e.get('state') == 'loaded' or e.get('online') is True for e in lut_clean)
+            tech_dict['lutron']['status'] = 'online' if all_ok else ('degraded' if any_ok else 'offline')
+            if all_ok:
+                tech_dict['lutron']['offline_reason'] = ''
+
+    if 'coolmaster' in tech_dict and isinstance(tech_dict['coolmaster'], dict):
+        cm_clean = [
+            e for e in (tech_dict['coolmaster'].get('entries') or [])
+            if not _is_entry_ignored_obj(e) and not _is_hub_item_muted(unmon_set, e.get('domain'), e.get('entry_id'), ('coolmaster',))
+        ]
+        tech_dict['coolmaster']['entries'] = cm_clean
+        if not cm_clean:
+            tech_dict['coolmaster']['detected'] = False
+            tech_dict['coolmaster']['status'] = 'not_configured'
+            tech_dict['coolmaster']['offline_reason'] = ''
+
+    if 'core_integrations' in tech_dict and isinstance(tech_dict['core_integrations'], dict):
+        clean_core = {}
+        for cdom, cgrp in tech_dict['core_integrations'].items():
+            if not isinstance(cgrp, dict) or _is_hub_item_muted(unmon_set, cdom):
+                continue
+            c_entries = [
+                e for e in (cgrp.get('entries') or [])
+                if not _is_entry_ignored_obj(e) and not _is_hub_item_muted(unmon_set, cdom, e.get('entry_id'))
+            ]
+            if not c_entries:
+                continue
+            tot = len(c_entries)
+            off_cnt = sum(1 for e in c_entries if e.get('online') is False or e.get('state') in ('setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'))
+            on_cnt = tot - off_cnt
+            clean_core[cdom] = {
+                'total': tot,
+                'online': on_cnt,
+                'offline': off_cnt,
+                'status': 'online' if off_cnt == 0 else ('degraded' if on_cnt > 0 else 'offline'),
+                'entries': c_entries,
+            }
+        tech_dict['core_integrations'] = clean_core
+
+    if 'failed_core_entries' in tech_dict and isinstance(tech_dict['failed_core_entries'], list):
+        if 'failed_core_entries' in unmon_set:
+            tech_dict['failed_core_entries'] = []
+        else:
+            tech_dict['failed_core_entries'] = [
+                e for e in tech_dict['failed_core_entries']
+                if not _is_entry_ignored_obj(e) and not _is_hub_item_muted(unmon_set, e.get('domain'), e.get('entry_id'))
+            ]
+
+    if 'self_healing' in tech_dict and isinstance(tech_dict['self_healing'], dict):
+        sh = tech_dict['self_healing']
+        raw_subs = sh.get('subsystems') or {}
+        clean_subs = {
+            sk: sv for sk, sv in raw_subs.items()
+            if isinstance(sv, dict) and sv.get('status') != 'disabled' and not _is_hub_item_muted(unmon_set, sk)
+        }
+        sh['subsystems'] = clean_subs
+        sh['recent_recoveries'] = [
+            r for r in (sh.get('recent_recoveries') or [])
+            if isinstance(r, dict) and not _is_hub_item_muted(unmon_set, r.get('subsystem', ''))
+        ]
+        sh['active'] = any(sv.get('status') == 'healing' for sv in clean_subs.values())
+
+    return tech_dict, knx_dict
+
+
 def release_ets_port(client_id):
     """
     Frees the ETS port allocated to client_id.
@@ -8972,6 +9139,59 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             return false;
         }
 
+        const CORE_DOMAIN_PRETTY_NAMES = {
+            'esphome': 'ESPHome',
+            'broadlink': 'Broadlink',
+            'wiz': 'WiZ',
+            'onvif': 'ONVIF',
+            'hikvision_next': 'Hikvision',
+            'apple_tv': 'Apple TV',
+            'smlight': 'SMLIGHT',
+            'dlna_dmr': 'DLNA Player',
+            'dlna_dms': 'DLNA Server',
+            'powertag_gateway': 'PowerTag',
+            'tplink_omada': 'TP-Link Omada',
+            'tplink': 'TP-Link',
+            'llmvision': 'LLM Vision',
+            'frigate': 'Frigate',
+            'sonos': 'Sonos',
+            'shelly': 'Shelly',
+            'wled': 'WLED',
+            'hue': 'Philips Hue',
+            'tuya': 'Tuya',
+            'localtuya': 'LocalTuya',
+            'local_tuya': 'LocalTuya',
+            'tasmota': 'Tasmota',
+            'mqtt': 'MQTT',
+            'bluesound': 'Bluesound',
+            'denonavr': 'Denon AVR',
+            'heos': 'HEOS',
+            'samsungtv': 'Samsung TV',
+            'lg_webos': 'LG webOS',
+            'webostv': 'LG webOS',
+            'androidtv': 'Android TV',
+            'androidtv_remote': 'Android TV',
+            'yeelight': 'Yeelight',
+            'reolink': 'Reolink',
+            'unifi': 'UniFi',
+            'unifi_protect': 'UniFi Protect',
+            'homekit': 'HomeKit',
+            'homekit_controller': 'HomeKit Device',
+            'cast': 'Google Cast',
+            'spotify': 'Spotify',
+            'plex': 'Plex',
+            'ollama': 'Ollama',
+            'sensibo': 'Sensibo',
+            'daikin': 'Daikin'
+        };
+
+        function formatCoreDomainName(dom) {
+            const key = String(dom || '').trim().toLowerCase();
+            if (!key) return 'Integration';
+            if (CORE_DOMAIN_PRETTY_NAMES[key]) return CORE_DOMAIN_PRETTY_NAMES[key];
+            return key.split('_').filter(Boolean).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+        }
+
         function renderTable(data) {
         window.renderFleetTable = renderTable;
             if (!Array.isArray(data)) return;
@@ -9306,23 +9526,47 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                 }
                                 if (c.technologies) {
                                     for (const [techKey, techVal] of Object.entries(c.technologies)) {
+                                        if (techKey === 'core_integrations' || techKey === 'self_healing' || techKey === 'failed_core_entries') continue;
                                         if (isMuted(techKey)) continue;
                                         if (techVal && techVal.detected) {
                                             if (techKey === 'lutron') {
-                                                const validL = (techVal.entries || []).filter(e => !isEntryIgnored(e));
-                                                if (validL.length > 0 && validL.every(e => e.state === 'loaded' || e.online === true)) {
+                                                const validL = (techVal.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
+                                                if (validL.length === 0 || validL.every(e => e.state === 'loaded' || e.online === true)) {
                                                     continue;
                                                 }
                                             } else if (techKey === 'coolmaster') {
-                                                const validCm = (techVal.entries || []).filter(e => !isEntryIgnored(e));
-                                                if (validCm.length > 0 && validCm.every(e => e.state === 'loaded' || e.online === true)) {
+                                                const validCm = (techVal.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
+                                                if (validCm.length === 0 || validCm.every(e => e.state === 'loaded' || e.online === true)) {
                                                     continue;
                                                 }
                                             }
-                                            if (techVal.status === 'error' || techVal.status === 'offline' || techVal.healthy === false || techVal.state === 'failed') {
+                                            if (techVal.status === 'error' || techVal.status === 'offline' || techVal.status === 'degraded' || techVal.healthy === false || techVal.state === 'failed') {
                                                 const prettyName = techKey === 'coolmaster' ? 'CoolMaster HVAC' : techKey.toUpperCase();
                                                 integrationIssues.push(`${prettyName} failure`);
                                             }
+                                        }
+                                    }
+                                    const coreMap = c.technologies.core_integrations;
+                                    if (coreMap && typeof coreMap === 'object') {
+                                        for (const [cDom, cGrp] of Object.entries(coreMap)) {
+                                            if (!cGrp || isMuted(cDom) || isMuted('core_' + cDom) || isMuted('failed_core_entries')) continue;
+                                            const validCore = (cGrp.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
+                                            if (validCore.length === 0) continue;
+                                            const offCore = validCore.filter(e => e.online === false || ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'].includes(e.state));
+                                            if (offCore.length > 0) {
+                                                const prettyCore = formatCoreDomainName(cDom);
+                                                integrationIssues.push(validCore.length > 1 ? `${prettyCore} (${offCore.length}/${validCore.length} Offline)` : `${prettyCore} Offline`);
+                                            }
+                                        }
+                                    } else if (Array.isArray(c.technologies.failed_core_entries) && !isMuted('failed_core_entries')) {
+                                        const failedByDom = {};
+                                        for (const fe of c.technologies.failed_core_entries) {
+                                            if (!fe || !fe.domain || isEntryIgnored(fe) || isMuted(fe.domain) || isMuted('core_' + fe.domain) || isMuted('entry_' + fe.entry_id)) continue;
+                                            failedByDom[fe.domain] = (failedByDom[fe.domain] || 0) + 1;
+                                        }
+                                        for (const [fDom, fCnt] of Object.entries(failedByDom)) {
+                                            const prettyCore = formatCoreDomainName(fDom);
+                                            integrationIssues.push(fCnt > 1 ? `${prettyCore} (${fCnt}x Offline)` : `${prettyCore} Offline`);
                                         }
                                     }
                                 }
@@ -9427,11 +9671,21 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                     `;
                                 }
 
-                                // Count configured subsystems
+                                // Count configured unmuted subsystems
                                 const subs = [];
-                                if (c.knx_ip || (c.knx_status && c.knx_status.configured)) subs.push('KNX');
+                                if ((c.knx_ip || (c.knx_status && c.knx_status.configured)) && !isMuted('knx')) subs.push('KNX');
                                 if (c.technologies) {
                                     for (const [k, v] of Object.entries(c.technologies)) {
+                                        if (k === 'self_healing' || k === 'failed_core_entries') continue;
+                                        if (k === 'core_integrations' && v && typeof v === 'object') {
+                                            for (const [cDom, cGrp] of Object.entries(v)) {
+                                                if (!cGrp || isMuted(cDom) || isMuted('core_' + cDom) || isMuted('failed_core_entries')) continue;
+                                                const validCore = (cGrp.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
+                                                if (validCore.length > 0) subs.push(formatCoreDomainName(cDom));
+                                            }
+                                            continue;
+                                        }
+                                        if (isMuted(k)) continue;
                                         if (v && (v.detected || v.status === 'online' || (v.entries && v.entries.length > 0))) {
                                             subs.push(k.toUpperCase());
                                         }
@@ -9475,15 +9729,13 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                     const matter = tech.matter || {};
                                     const badges = [];
 
-                                    // 1. KNX (Strict reality check: only show if genuinely configured on the Gavasah Gateway)
-                                    const hasKnx = Boolean(knx.configured && knx.reason !== 'no_knx_integration' && ((knx.gateway_ip && knx.gateway_ip !== '192.168.1.100' && knx.gateway_ip !== '192.168.1.111' && knx.gateway_ip !== '—' && knx.gateway_ip !== 'none' && (knx.connection_type !== 'addon_options' || knx.reachable)) || (c.knx_ip && c.knx_ip !== '192.168.1.100' && c.knx_ip !== '192.168.1.111' && c.knx_ip !== '—' && c.knx_ip !== 'none' && c.knx_ip !== '')));
+                                    // 1. KNX (Strict reality check + edge-mute invisibility: omit completely when muted)
+                                    const hasKnx = !isMuted('knx') && Boolean(knx.configured && knx.reason !== 'no_knx_integration' && ((knx.gateway_ip && knx.gateway_ip !== '192.168.1.100' && knx.gateway_ip !== '192.168.1.111' && knx.gateway_ip !== '—' && knx.gateway_ip !== 'none' && (knx.connection_type !== 'addon_options' || knx.reachable)) || (c.knx_ip && c.knx_ip !== '192.168.1.100' && c.knx_ip !== '192.168.1.111' && c.knx_ip !== '—' && c.knx_ip !== 'none' && c.knx_ip !== '')));
                                     if (hasKnx) {
                                         const ep = knx.gateway_ip ? `${knx.gateway_ip}:${knx.gateway_port || 3671}` : (c.knx_ip ? `${c.knx_ip}:${c.knx_port || 3671}` : 'Bus');
                                         const isKnxOnline = Boolean(knx.reachable || knx.state === 'connected' || knx.status === 'online');
                                         const knxHealing = shSubsystems['knx'];
-                                        if (isMuted('knx')) {
-                                            badges.push(`<span class="tech-badge" style="background: rgba(100, 116, 139, 0.15); color: #94a3b8; border: 1px solid rgba(100, 116, 139, 0.3); cursor: pointer;" onclick="openIntegrationDiagnostics('${c.client_id}', 'knx', event)" title="KNXnet/IP Monitoring Muted • Click to manage"><span class="tech-dot" style="background:#64748b;"></span>KNX (Muted)</span>`);
-                                        } else if (knxHealing && knxHealing.status === 'healing' && (knxHealing.attempts || 0) <= 5) {
+                                        if (knxHealing && knxHealing.status === 'healing' && (knxHealing.attempts || 0) <= 5) {
                                             badges.push(`<span class="tech-badge tech-status-healing" onclick="openIntegrationDiagnostics('${c.client_id}', 'knx', event)" style="cursor: pointer;" title="Autonomous Self-Healing in Progress (Attempt ${knxHealing.attempts}/5: ${escapeHtml(knxHealing.last_action || 'Remediating')}) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#facc15; box-shadow: 0 0 6px #facc15;"></span>KNX Healing (${knxHealing.attempts}/5)</span>`);
                                         } else if (isKnxOnline) {
                                             const latStr = knx.latency_ms ? ` (${knx.latency_ms}ms)` : '';
@@ -9494,22 +9746,20 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                         }
                                     }
 
-                                    // 2. Remote ETS Interface Badge (Only show if client actually has genuine KNX and an allocated port)
+                                    // 2. Remote ETS Interface Badge (Only show if client actually has unmuted genuine KNX and an allocated port)
                                     if (c.ets_port && hasKnx) {
                                         const etsTargetDesc = c.ets_target_type === 'onboard' ? 'Onboard NCN5120' : (c.ets_target_ip ? `LAN: ${c.ets_target_ip}` : 'Remote KNX');
                                         badges.push(`<span class="tech-badge tech-ets" style="background: rgba(168, 85, 247, 0.15); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.35); cursor: pointer;" onclick="copyEtsRemoteUrl('${c.domain}', ${c.ets_port}, event)" title="Remote ETS Interface (${escapeHtml(etsTargetDesc)}) - Click to copy URL & Port"><span class="tech-dot" style="background:#c084fc;"></span>🔌 ETS :${c.ets_port}</span>`);
                                     }
 
-                                    // 3. Zigbee (Detects Zigbee2MQTT instances and ZHA with online/offline state)
-                                    if (zigbee.detected || (zigbee.instances && zigbee.instances.length > 0) || zigbee.zha_detected) {
-                                        const insts = zigbee.instances || [];
+                                    // 3. Zigbee (Detects Zigbee2MQTT instances and ZHA with online/offline state; muted instances hidden)
+                                    if (!isMuted('zigbee') && (zigbee.detected || (zigbee.instances && zigbee.instances.length > 0) || zigbee.zha_detected)) {
+                                        const insts = (zigbee.instances || []).filter(i => !i.muted && !isMuted(i.key) && !(i.slug && isMuted('z2m_' + String(i.slug).toLowerCase())));
                                         const runningInsts = insts.filter(i => i.running || i.state === 'started');
                                         const failedInsts = insts.filter(i => !i.running && i.state !== 'started');
-                                        const isZha = Boolean(zigbee.zha_detected);
+                                        const isZha = Boolean(zigbee.zha_detected) && !isMuted('zha');
 
-                                        if (isMuted('zigbee')) {
-                                            badges.push(`<span class="tech-badge" style="background: rgba(100, 116, 139, 0.15); color: #94a3b8; border: 1px solid rgba(100, 116, 139, 0.3); cursor: pointer;" onclick="openIntegrationDiagnostics('${c.client_id}', 'zigbee', event)" title="Zigbee Monitoring Muted • Click to manage"><span class="tech-dot" style="background:#64748b;"></span>Zigbee (Muted)</span>`);
-                                        } else if (insts.length > 0) {
+                                        if (insts.length > 0) {
                                             if (failedInsts.length === 0) {
                                                 const zLbl = insts.length > 1 ? `Zigbee (${insts.length}x Z2M Online)` : 'Zigbee (Z2M Online)';
                                                 badges.push(`<span class="tech-badge tech-zigbee tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'zigbee', event)" style="cursor: pointer;" title="Zigbee2MQTT Online (${insts.map(i => i.name).join(', ')}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>${escapeHtml(zLbl)}</span>`);
@@ -9525,18 +9775,16 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                         }
                                     }
 
-                                    // 4. Lutron (Grouped & status aware: online / degraded / offline)
-                                    const lEntries = (lutron.entries || []).filter(e => !isEntryIgnored(e));
-                                    if (lutron.detected && lEntries.length > 0) {
+                                    // 4. Lutron (Grouped & status aware: online / degraded / offline; muted omitted)
+                                    const lEntries = (lutron.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id) && !isMuted(e.domain));
+                                    if (!isMuted('lutron') && lutron.detected && lEntries.length > 0) {
                                         const runningL = lEntries.filter(e => e.state === 'loaded' || e.online === true);
                                         const failedL = lEntries.filter(e => e.state !== 'loaded' && e.online === false);
                                         const isLutronOffline = Boolean(lutron.status === 'offline' || lutron.offline_reason || (lEntries.length > 0 && runningL.length === 0));
                                         const lTitle = lEntries.length > 0 ? lEntries.map(e => e.title || e.domain).join(', ') : 'Lutron Repeater';
                                         const lutHealing = shSubsystems['lutron'];
 
-                                        if (isMuted('lutron')) {
-                                            badges.push(`<span class="tech-badge" style="background: rgba(100, 116, 139, 0.15); color: #94a3b8; border: 1px solid rgba(100, 116, 139, 0.3); cursor: pointer;" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" title="Lutron Monitoring Muted • Click to manage"><span class="tech-dot" style="background:#64748b;"></span>Lutron (Muted)</span>`);
-                                        } else if (lutHealing && lutHealing.status === 'healing' && (lutHealing.attempts || 0) < 5) {
+                                        if (lutHealing && lutHealing.status === 'healing' && (lutHealing.attempts || 0) < 5) {
                                             badges.push(`<span class="tech-badge tech-status-healing" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Autonomous Self-Healing in Progress (Attempt ${lutHealing.attempts}/5: ${escapeHtml(lutHealing.last_action || 'Remediating')}) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#facc15; box-shadow: 0 0 6px #facc15;"></span>Lutron Healing (${lutHealing.attempts}/5)</span>`);
                                         } else if (lutHealing && (lutHealing.status === 'exhausted' || (lutHealing.attempts || 0) >= 5)) {
                                             badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Autonomous Self-Healing Halted (5/5 Attempts Failed) • Notified • Resets on restart • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Lutron (5/5 Healing Failed)</span>`);
@@ -9556,31 +9804,27 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                         }
                                     }
 
-                                    // 5. Matter
-                                    if (matter.detected) {
+                                    // 5. Matter (muted omitted completely)
+                                    if (!isMuted('matter') && matter.detected) {
                                         const isMatterOnline = Boolean(matter.state === 'started' || matter.state === 'running' || matter.status === 'online');
-                                        if (isMuted('matter')) {
-                                            badges.push(`<span class="tech-badge" style="background: rgba(100, 116, 139, 0.15); color: #94a3b8; border: 1px solid rgba(100, 116, 139, 0.3); cursor: pointer;" onclick="openIntegrationDiagnostics('${c.client_id}', 'matter', event)" title="Matter Monitoring Muted • Click to manage"><span class="tech-dot" style="background:#64748b;"></span>Matter (Muted)</span>`);
-                                        } else if (isMatterOnline) {
+                                        if (isMatterOnline) {
                                             badges.push(`<span class="tech-badge tech-matter tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'matter', event)" style="cursor: pointer;" title="Matter Server Online • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>Matter Online</span>`);
                                         } else {
                                             badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'matter', event)" style="cursor: pointer;" title="Matter Server Offline • Reason: ${escapeHtml(matter.state || 'stopped')} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Matter Offline (${escapeHtml(matter.state || 'stopped')})</span>`);
                                         }
                                     }
 
-                                    // 6. CoolMaster (CoolMasterNet / CoolAutomation VRV/VRF HVAC)
+                                    // 6. CoolMaster (CoolMasterNet / CoolAutomation VRV/VRF HVAC; muted omitted)
                                     const coolmaster = tech.coolmaster || {};
-                                    const cmEntries = (coolmaster.entries || []).filter(e => !isEntryIgnored(e));
-                                    if (coolmaster.detected && cmEntries.length > 0) {
+                                    const cmEntries = (coolmaster.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id) && !isMuted(e.domain));
+                                    if (!isMuted('coolmaster') && coolmaster.detected && cmEntries.length > 0) {
                                         const runningCm = cmEntries.filter(e => e.state === 'loaded' || e.online === true);
                                         const failedCm = cmEntries.filter(e => e.state === 'setup_error' || e.state === 'setup_retry' || e.state === 'not_loaded' || e.online === false);
                                         const isCmOffline = Boolean(coolmaster.status === 'offline' || coolmaster.status === 'setup_retry' || coolmaster.status === 'setup_error' || coolmaster.offline_reason || failedCm.length > 0);
                                         const cmTitle = cmEntries.length > 0 ? cmEntries.map(e => e.title || `${e.host || ''}:${e.port || 10102}`).join(', ') : 'CoolMaster Gateway';
                                         const cmHealing = shSubsystems['coolmaster'];
                                         const effectiveReason = coolmaster.offline_reason || (failedCm.length > 0 ? (failedCm[0].reason || `Integration in '${failedCm[0].state}' state`) : 'HVAC Gateway / Line Faulty');
-                                        if (isMuted('coolmaster')) {
-                                            badges.push(`<span class="tech-badge" style="background: rgba(100, 116, 139, 0.15); color: #94a3b8; border: 1px solid rgba(100, 116, 139, 0.3); cursor: pointer;" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" title="CoolMaster Monitoring Muted • Click to manage"><span class="tech-dot" style="background:#64748b;"></span>CoolMaster (Muted)</span>`);
-                                        } else if (cmHealing && cmHealing.status === 'healing' && (cmHealing.attempts || 0) < 5) {
+                                        if (cmHealing && cmHealing.status === 'healing' && (cmHealing.attempts || 0) < 5) {
                                             badges.push(`<span class="tech-badge tech-status-healing" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="Autonomous Self-Healing in Progress (Attempt ${cmHealing.attempts}/5: ${escapeHtml(cmHealing.last_action || 'Remediating')}) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#facc15; box-shadow: 0 0 6px #facc15;"></span>CoolMaster Healing (${cmHealing.attempts}/5)</span>`);
                                         } else if (cmHealing && (cmHealing.status === 'exhausted' || (cmHealing.attempts || 0) >= 5)) {
                                             badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="Autonomous Self-Healing Halted (5/5 Attempts Failed) • Notified • Resets on restart • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>CoolMaster (5/5 Healing Failed)</span>`);
@@ -9599,41 +9843,50 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                         }
                                     }
 
-                                    // 7. Generic Core Integrations (Grouped by Domain, identical to multiple Zigbee2MQTT pattern)
-                                    if (tech.failed_core_entries && tech.failed_core_entries.length > 0) {
-                                        const dedicatedDomains = new Set(['knx', 'lutron', 'lutron_caseta', 'lutron_homeworks', 'matter', 'coolmaster', 'coolmasternet', 'coolautomation', 'zha', 'zigbee']);
+                                    // 7. Generic Core Integrations (Grouped by Domain: Online / Degraded / Offline; muted invisible)
+                                    const dedicatedDomains = new Set(['knx', 'lutron', 'lutron_caseta', 'lutron_homeworks', 'matter', 'coolmaster', 'coolmasternet', 'coolautomation', 'zha', 'zigbee']);
+                                    if (tech.core_integrations && typeof tech.core_integrations === 'object' && !isMuted('failed_core_entries')) {
+                                        const coreCards = [];
+                                        for (const [cDomain, cGrp] of Object.entries(tech.core_integrations)) {
+                                            if (!cDomain || !cGrp || dedicatedDomains.has(cDomain)) continue;
+                                            if (isMuted(cDomain) || isMuted('core_' + cDomain)) continue;
+                                            const validC = (cGrp.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
+                                            if (validC.length === 0) continue;
+                                            const total = validC.length;
+                                            const failedC = validC.filter(e => e.online === false || ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'].includes(e.state));
+                                            const onlineCnt = total - failedC.length;
+                                            const offlineCnt = failedC.length;
+                                            const rank = offlineCnt === 0 ? 2 : (onlineCnt > 0 ? 1 : 0);
+                                            coreCards.push({ domain: cDomain, pretty: formatCoreDomainName(cDomain), total, onlineCnt, offlineCnt, validC, failedC, rank });
+                                        }
+                                        coreCards.sort((a, b) => (a.rank - b.rank) || a.pretty.localeCompare(b.pretty));
+                                        for (const cc of coreCards) {
+                                            if (cc.offlineCnt === 0) {
+                                                const lbl = cc.total > 1 ? `${cc.pretty} (${cc.total} Online)` : `${cc.pretty} Online`;
+                                                badges.push(`<span class="tech-badge tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${cc.domain}', event)" style="cursor: pointer;" title="${escapeHtml(cc.pretty)} Online (${cc.total} device${cc.total > 1 ? 's' : ''}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>${escapeHtml(lbl)}</span>`);
+                                            } else if (cc.onlineCnt > 0) {
+                                                const errSummary = cc.failedC.slice(0, 4).map(e => `${e.title || cc.domain}${e.ip ? ' @ ' + e.ip : ''}`).join(', ');
+                                                badges.push(`<span class="tech-badge tech-status-degraded" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${cc.domain}', event)" style="cursor: pointer;" title="${escapeHtml(cc.pretty)} Degraded (${cc.onlineCnt}/${cc.total} Online) • Offline: ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot" style="background:#f59e0b; box-shadow: 0 0 6px #f59e0b;"></span>${escapeHtml(cc.pretty)} (${cc.onlineCnt}/${cc.total} Online)</span>`);
+                                            } else {
+                                                const lbl = cc.total > 1 ? `${cc.pretty} (${cc.total}x Offline)` : `${cc.pretty} Offline`;
+                                                const errSummary = cc.failedC.slice(0, 4).map(e => `${e.title || cc.domain}: ${e.reason || e.state || 'Offline'}`).join(' • ');
+                                                badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${cc.domain}', event)" style="cursor: pointer;" title="${escapeHtml(cc.pretty)} Offline • ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>${escapeHtml(lbl)}</span>`);
+                                            }
+                                        }
+                                    } else if (tech.failed_core_entries && tech.failed_core_entries.length > 0 && !isMuted('failed_core_entries')) {
                                         const grouped = {};
                                         for (const fentry of tech.failed_core_entries) {
                                             if (!fentry || !fentry.domain || dedicatedDomains.has(fentry.domain) || isEntryIgnored(fentry)) continue;
+                                            if (isMuted(fentry.domain) || isMuted('core_' + fentry.domain) || isMuted('entry_' + fentry.entry_id)) continue;
                                             if (!grouped[fentry.domain]) grouped[fentry.domain] = [];
                                             grouped[fentry.domain].push(fentry);
                                         }
-                                        const domainPrettyNames = {
-                                            'bluesound': 'Bluesound',
-                                            'sonos': 'Sonos',
-                                            'denonavr': 'Denon AVR',
-                                            'heos': 'HEOS',
-                                            'samsungtv': 'Samsung TV',
-                                            'lg_webos': 'LG webOS TV',
-                                            'apple_tv': 'Apple TV',
-                                            'androidtv': 'Android TV',
-                                            'tuya': 'Tuya',
-                                            'shelly': 'Shelly',
-                                            'yeelight': 'Yeelight',
-                                            'tasmota': 'Tasmota',
-                                            'mqtt': 'MQTT',
-                                            'wled': 'WLED'
-                                        };
                                         for (const [fDomain, fEntries] of Object.entries(grouped)) {
-                                            const pretty = domainPrettyNames[fDomain] || (fDomain.charAt(0).toUpperCase() + fDomain.slice(1));
+                                            const pretty = formatCoreDomainName(fDomain);
                                             const count = fEntries.length;
                                             const badgeLabel = count > 1 ? `${pretty} (${count}x Offline)` : `${pretty} Offline`;
                                             const summary = fEntries.map(e => `${e.title || fDomain}: ${e.reason || e.state || 'Failed'}`).join(' • ');
-                                            if (isMuted(fDomain) || isMuted('core_' + fDomain) || isMuted('failed_core_entries')) {
-                                                badges.push(`<span class="tech-badge" style="background: rgba(100, 116, 139, 0.15); color: #94a3b8; border: 1px solid rgba(100, 116, 139, 0.3); cursor: pointer;" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${fDomain}', event)" title="${escapeHtml(pretty)} Monitoring Muted • Click to manage"><span class="tech-dot" style="background:#64748b;"></span>${escapeHtml(pretty)} (Muted)</span>`);
-                                            } else {
-                                                badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${fDomain}', event)" style="cursor: pointer;" title="${escapeHtml(pretty)} Offline (${count} endpoint${count > 1 ? 's' : ''}) • ${escapeHtml(summary)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>${escapeHtml(badgeLabel)}</span>`);
-                                            }
+                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${fDomain}', event)" style="cursor: pointer;" title="${escapeHtml(pretty)} Offline (${count} endpoint${count > 1 ? 's' : ''}) • ${escapeHtml(summary)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>${escapeHtml(badgeLabel)}</span>`);
                                         }
                                     }
 
@@ -9679,15 +9932,15 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                 <div style="margin-top: 3px; display: flex; gap: 3px; flex-wrap: wrap; font-size: 9px; font-family: monospace;">
                                     <span class="v-pill" style="background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 3px; padding: 1px 4px; color: #cbd5e1;" title="Home Assistant Core: ${escapeHtml(sys.core_version || '—')} ${sys.core_latest_version ? `(Latest: ${escapeHtml(sys.core_latest_version)})` : ''}">
                                         Core: ${escapeHtml(sys.core_version || '—')}
-                                        ${currentUser.role === 'manufacturer' && sys.core_update_available ? `<span style="color: #38bdf8; cursor: pointer; font-weight: bold; margin-left: 2px;" onclick="triggerClientUpdate('${c.client_id}', 'update_core', '${escapeHtml(c.name)}')" title="Update Core to ${escapeHtml(sys.core_latest_version)}">⬆️</span>` : ''}
+                                        ${currentUser.role === 'manufacturer' && sys.core_update_available ? `<span style="color: #38bdf8; cursor: pointer; font-weight: bold; margin-left: 2px;" onclick="triggerClientUpdate('${c.client_id}', 'update_core', '${escapeHtml(c.name)}')" title="Update Core to Latest">⬆️</span>` : ''}
                                     </span>
                                     <span class="v-pill" style="background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 3px; padding: 1px 4px; color: #cbd5e1;" title="Supervisor: ${escapeHtml(sys.supervisor_version || '—')} ${sys.supervisor_latest_version ? `(Latest: ${escapeHtml(sys.supervisor_latest_version)})` : ''}">
                                         Sup: ${escapeHtml(sys.supervisor_version || '—')}
-                                        ${currentUser.role === 'manufacturer' && sys.supervisor_update_available ? `<span style="color: #818cf8; cursor: pointer; font-weight: bold; margin-left: 2px;" onclick="triggerClientUpdate('${c.client_id}', 'update_supervisor', '${escapeHtml(c.name)}')" title="Update Supervisor to ${escapeHtml(sys.supervisor_latest_version)}">⬆️</span>` : ''}
+                                        ${currentUser.role === 'manufacturer' && sys.supervisor_update_available ? `<span style="color: #818cf8; cursor: pointer; font-weight: bold; margin-left: 2px;" onclick="triggerClientUpdate('${c.client_id}', 'update_supervisor', '${escapeHtml(c.name)}')" title="Update Supervisor to Latest">⬆️</span>` : ''}
                                     </span>
-                                    <span class="v-pill" style="background: rgba(34, 211, 238, 0.12); border: 1px solid rgba(34, 211, 238, 0.3); border-radius: 3px; padding: 1px 4px; color: #22d3ee;" title="Gavasah Cloud Agent: v${escapeHtml(sys.addon_version || '1.1.x')} ${sys.addon_latest_version ? `(Latest: v${escapeHtml(sys.addon_latest_version)})` : ''}">
-                                        Agent: v${escapeHtml(sys.addon_version || '1.1.x')}
-                                        ${currentUser.role === 'manufacturer' && (sys.addon_version !== '1.3.3' || sys.addon_update_available) ? `<span style="color: #22d3ee; cursor: pointer; font-weight: bold; margin-left: 2px;" onclick="triggerClientUpdate('${c.client_id}', 'update_addon', '${escapeHtml(c.name)}')" title="Update Agent to v1.3.3">⬆️</span>` : ''}
+                                    <span class="v-pill" style="background: rgba(34, 211, 238, 0.12); border: 1px solid rgba(34, 211, 238, 0.3); border-radius: 3px; padding: 1px 4px; color: #22d3ee;" title="Gavasah Cloud Agent: v${escapeHtml(sys.addon_version || '—')} ${sys.addon_latest_version ? `(Latest: v${escapeHtml(sys.addon_latest_version)})` : ''}">
+                                        Agent: v${escapeHtml(sys.addon_version || '—')}
+                                        ${currentUser.role === 'manufacturer' && sys.addon_update_available ? `<span style="color: #22d3ee; cursor: pointer; font-weight: bold; margin-left: 2px;" onclick="triggerClientUpdate('${c.client_id}', 'update_addon', '${escapeHtml(c.name)}')" title="Update Gavasah Add-on to Latest">⬆️</span>` : ''}
                                     </span>
                                 </div>
                                 ${sys.last_error ? `
@@ -9755,16 +10008,16 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                         <span>🔄</span> Remote Reboot Gateway
                                     </button>
 
-                                    <!-- Individual System Updates: Restricted to Manufacturer ONLY -->
+                                    <!-- Individual System Updates: Restricted to Manufacturer ONLY (always targets Latest) -->
                                     ${currentUser.role === 'manufacturer' ? `
-                                        <button type="button" class="action-menu-item" style="color: #38bdf8;" onclick="triggerClientUpdate('${c.client_id}', 'update_core', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Update Home Assistant Core on this gateway">
-                                            <span>📦</span> Update HA Core ${sys.core_latest_version ? `(${escapeHtml(sys.core_latest_version)})` : ''}
+                                        <button type="button" class="action-menu-item" style="color: #38bdf8;" onclick="triggerClientUpdate('${c.client_id}', 'update_core', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Update Home Assistant Core to latest available version on this gateway">
+                                            <span>📦</span> Update HA Core (Latest)
                                         </button>
-                                        <button type="button" class="action-menu-item" style="color: #818cf8;" onclick="triggerClientUpdate('${c.client_id}', 'update_supervisor', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Update Home Assistant Supervisor on this gateway">
-                                            <span>🛡️</span> Update HA Supervisor ${sys.supervisor_latest_version ? `(${escapeHtml(sys.supervisor_latest_version)})` : ''}
+                                        <button type="button" class="action-menu-item" style="color: #818cf8;" onclick="triggerClientUpdate('${c.client_id}', 'update_supervisor', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Update Home Assistant Supervisor to latest available version on this gateway">
+                                            <span>🛡️</span> Update HA Supervisor (Latest)
                                         </button>
-                                        <button type="button" class="action-menu-item" style="color: #22d3ee;" onclick="triggerClientUpdate('${c.client_id}', 'update_addon', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Update Gavasah Cloud Agent add-on on this gateway">
-                                            <span>🚀</span> Update Gavasah Add-on (v1.2.0)
+                                        <button type="button" class="action-menu-item" style="color: #22d3ee;" onclick="triggerClientUpdate('${c.client_id}', 'update_addon', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Update Gavasah Cloud Agent add-on to latest available version on this gateway">
+                                            <span>🚀</span> Update Gavasah Add-on (Latest)
                                         </button>
                                     ` : ''}
                                     <button type="button" class="action-menu-item" onclick="openLogsModal('${c.client_id}'); closeAllActionMenus();">
@@ -9788,6 +10041,8 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                         <button type="button" class="action-menu-item" style="color: ${c.approval_status === 'approved' ? '#f59e0b' : '#10b981'};" onclick="toggleDeviceActivation('${c.client_id}', ${c.approval_status !== 'approved'}, '${escapeHtml(c.name)}'); closeAllActionMenus();" title="${c.approval_status === 'approved' ? 'Deactivate device and lock all Gavasah add-ons' : 'Activate device and unlock all Gavasah add-ons'}">
                                             <span>${c.approval_status === 'approved' ? '⛔' : '✅'}</span> ${c.approval_status === 'approved' ? 'Deactivate Device' : 'Activate Device'}
                                         </button>
+                                    ` : ''}
+                                    ${currentUser.role === 'manufacturer' ? `
                                         <button type="button" class="action-menu-item" style="color: #a78bfa;" onclick="resetHardwareBinding('${c.client_id}', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Clear bound storage/machine hardware ID if physical controller was replaced (RMA)">
                                             <span>🔑</span> Reset Hardware Lock
                                         </button>
@@ -9830,6 +10085,10 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
         // REMOTE REBOOT & OTA UPDATES DISPATCHERS
         // ======================================================================
         async function resetHardwareBinding(clientId, clientName) {
+            if (currentUser.role !== 'manufacturer') {
+                showToast('Only Manufacturer HQ can reset hardware lock.', 'error');
+                return;
+            }
             if (!confirm(`RESET HARDWARE BINDING\n\nClear bound storage/silicon fingerprint for '${clientName}'?\nOnly do this when replacing physical controller hardware.`)) return;
             try {
                 const resp = await fetch('/api/clients/reset_hardware_binding', {
@@ -9886,11 +10145,15 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
         }
 
         async function triggerClientUpdate(clientId, updateType, clientName) {
+            if (currentUser.role !== 'manufacturer') {
+                showToast('System updates are restricted to Manufacturer HQ only.', 'error');
+                return;
+            }
             const titles = {
-                'update_core': 'Home Assistant Core',
-                'update_supervisor': 'Home Assistant Supervisor',
-                'update_addon': 'Gavasah Cloud Agent Add-on (v1.3.3)',
-                'update_all': 'Full System (Core + Supervisor + Add-on)'
+                'update_core': 'Home Assistant Core (Latest)',
+                'update_supervisor': 'Home Assistant Supervisor (Latest)',
+                'update_addon': 'Gavasah Cloud Agent Add-on (Latest)',
+                'update_all': 'Full System Latest (Core + Supervisor + Add-on)'
             };
             const desc = titles[updateType] || updateType;
             if (!confirm(`Dispatch Over-The-Air update for '${clientName}'?\n\nTarget: ${desc}\n\nThe gateway will execute the update on its next heartbeat pulse.`)) {
@@ -9938,6 +10201,7 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
         }
 
         function openFleetUpdateModal() {
+            if (currentUser.role !== 'manufacturer') return;
             const modal = document.getElementById('fleet-update-modal');
             if (modal) modal.classList.add('active');
         }
@@ -9948,11 +10212,15 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
         }
 
         async function triggerFleetBatchUpdate(updateType) {
+            if (currentUser.role !== 'manufacturer') {
+                showToast('Fleet updates are restricted to Manufacturer HQ only.', 'error');
+                return;
+            }
             const titles = {
-                'update_addon': 'Gavasah Cloud Agent Add-on (v1.3.3)',
-                'update_core': 'Home Assistant Core',
-                'update_supervisor': 'Home Assistant Supervisor',
-                'update_all': 'Master Full Fleet Update (All Subsystems)'
+                'update_addon': 'Gavasah Cloud Agent Add-on (Latest)',
+                'update_core': 'Home Assistant Core (Latest)',
+                'update_supervisor': 'Home Assistant Supervisor (Latest)',
+                'update_all': 'Master Full Fleet Update to Latest (All Subsystems)'
             };
             const desc = titles[updateType] || updateType;
             if (!confirm(`⚠️ CONFIRM FLEET-WIDE BATCH UPDATE\n\nComponent: ${desc}\n\nThis will dispatch update commands across ALL client gateways in the fleet. Proceed?`)) {
@@ -11662,32 +11930,38 @@ All active sessions for this integrator will be terminated immediately.` : '';
                 }
             } else if (techKey.startsWith('core_')) {
                 const coreDomain = techKey.slice(5);
-                const domainPrettyNames = {
-                    'bluesound': 'Bluesound Multi-Room Audio',
-                    'sonos': 'Sonos Multi-Room Audio',
-                    'denonavr': 'Denon AVR Audio',
-                    'heos': 'HEOS Multi-Room Audio',
-                    'samsungtv': 'Samsung Smart TV',
-                    'lg_webos': 'LG webOS Smart TV',
-                    'apple_tv': 'Apple TV',
-                    'androidtv': 'Android TV',
-                    'tuya': 'Tuya Smart IoT',
-                    'shelly': 'Shelly Smart Relays',
-                    'yeelight': 'Yeelight Smart Lighting',
-                    'tasmota': 'Tasmota Smart IoT',
-                    'mqtt': 'MQTT Broker Connection',
-                    'wled': 'WLED Addressable LEDs'
-                };
-                techName = domainPrettyNames[coreDomain] || `${coreDomain.charAt(0).toUpperCase() + coreDomain.slice(1)} Subsystem`;
-                const allFailed = (tech.failed_core_entries || []).filter(e => e.domain === coreDomain && !isEntryIgnored(e));
-                isOnline = allFailed.length === 0;
-                if (allFailed.length > 0) {
-                    endpoint = allFailed.map(e => `${e.title || coreDomain} (${e.state || 'offline'})`).join(', ');
-                    reason = allFailed.map(e => `${e.title || coreDomain}: ${e.reason || e.state || 'offline'}`).join('; ');
-                    fixAction = `Verify local network connectivity, IP addressing, and power status for ${techName} device(s) on the client LAN. Check if device is powered on and accessible.`;
+                techName = `${formatCoreDomainName(coreDomain)} Integration`;
+                const unmonCore = client.unmonitored_integrations || [];
+                const isEntryMuted = (eid) => eid && unmonCore.includes('entry_' + eid);
+                const coreGrp = tech.core_integrations && tech.core_integrations[coreDomain];
+                if (coreGrp && Array.isArray(coreGrp.entries)) {
+                    const validEntries = coreGrp.entries.filter(e => !isEntryIgnored(e) && !isEntryMuted(e.entry_id));
+                    const failedEntries = validEntries.filter(e => e.online === false || ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'].includes(e.state));
+                    const onlineCount = validEntries.length - failedEntries.length;
+                    isOnline = failedEntries.length === 0 && validEntries.length > 0;
+                    statusText = isOnline ? `ONLINE (${validEntries.length}/${validEntries.length})` : (onlineCount > 0 ? `DEGRADED (${onlineCount}/${validEntries.length} ONLINE)` : 'OFFLINE');
+                    endpoint = validEntries.map(e => {
+                        const isOk = e.online !== false && !['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'].includes(e.state);
+                        const ipTag = e.ip ? ` [${e.ip}]` : '';
+                        return `${isOk ? '🟢' : '🔴'} ${e.title || coreDomain}${ipTag}`;
+                    }).join(' • ') || `${techName} Entry`;
+                    if (failedEntries.length > 0) {
+                        reason = failedEntries.map(e => `${e.title || coreDomain}${e.ip ? ' (' + e.ip + ')' : ''}: ${e.reason || e.state || 'Offline'}`).join('; ');
+                        fixAction = `Check LAN connectivity, IP addressing, and power for the ${failedEntries.length} offline ${formatCoreDomainName(coreDomain)} device(s).`;
+                    } else {
+                        fixAction = `All ${validEntries.length} ${formatCoreDomainName(coreDomain)} device(s) are online and communicating normally.`;
+                    }
                 } else {
-                    endpoint = `${techName} Entry`;
-                    fixAction = `${techName} integration is loaded and communicating normally.`;
+                    const allFailed = (tech.failed_core_entries || []).filter(e => e.domain === coreDomain && !isEntryIgnored(e) && !isEntryMuted(e.entry_id));
+                    isOnline = allFailed.length === 0;
+                    if (allFailed.length > 0) {
+                        endpoint = allFailed.map(e => `${e.title || coreDomain} (${e.state || 'offline'})`).join(', ');
+                        reason = allFailed.map(e => `${e.title || coreDomain}: ${e.reason || e.state || 'offline'}`).join('; ');
+                        fixAction = `Verify local network connectivity, IP addressing, and power status for ${techName} device(s) on the client LAN.`;
+                    } else {
+                        endpoint = `${techName} Entry`;
+                        fixAction = `${techName} integration is loaded and communicating normally.`;
+                    }
                 }
             }
 
@@ -12040,7 +12314,7 @@ All active sessions for this integrator will be terminated immediately.` : '';
                     <div style="display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; background: rgba(34, 211, 238, 0.08); border: 1px solid rgba(34, 211, 238, 0.25); border-radius: 8px;">
                         <div>
                             <div style="font-size: 13px; font-weight: 700; color: #22d3ee;">Gavasah Cloud Agent Add-on</div>
-                            <div style="font-size: 11px; color: #94a3b8;">Updates agent container to latest release (v1.2.0 with Self-Healing Engine)</div>
+                            <div style="font-size: 11px; color: #94a3b8;">Updates agent container to latest available release across fleet</div>
                         </div>
                         <button class="btn-sm" style="background: #0284c7; color: #fff; font-weight: 700; border: none; padding: 6px 12px;" onclick="triggerFleetBatchUpdate('update_addon')">
                             Update All Add-ons
@@ -13587,7 +13861,14 @@ PersistentKeepalive = 25
                 self.send_json(404, {'error': 'Client site not found'})
                 return
             c = clients[client_id]
-            if user['role'] == 'dealer' and c.get('dealer_id') != user['id']:
+            if action in ('update_core', 'update_supervisor', 'update_addon', 'update_all'):
+                if user.get('role') != 'manufacturer':
+                    self.send_json(403, {'error': 'System and add-on updates are restricted to Manufacturer HQ only'})
+                    return
+            elif user['role'] == 'dealer' and c.get('dealer_id') != user['id']:
+                self.send_json(403, {'error': 'Unauthorized for this client site'})
+                return
+            elif user['role'] == 'integrator' and c.get('integrator_id') != user['id'] and c.get('dealer_id') != user.get('dealer_id'):
                 self.send_json(403, {'error': 'Unauthorized for this client site'})
                 return
 
@@ -15219,7 +15500,25 @@ PersistentKeepalive = 25
                 except: net_dict = {}
 
             knx_dict = body.get('knx_status') or {}
-            tech_dict = body.get('technologies') or {}
+            tech_dict = body.get('technologies')
+            if tech_dict is None:
+                try:
+                    tech_dict = json.loads(client.get('technologies_json') or '{}')
+                except Exception:
+                    tech_dict = {}
+            if not isinstance(tech_dict, dict):
+                tech_dict = {}
+
+            unmon_val = client.get('unmonitored_integrations')
+            try:
+                unmon_list = json.loads(unmon_val) if isinstance(unmon_val, str) else (unmon_val or [])
+            except Exception:
+                unmon_list = []
+            if body.get('local_unmonitored_sync') and isinstance(body.get('unmonitored_integrations'), list):
+                unmon_list = [str(x).strip() for x in body['unmonitored_integrations'] if str(x).strip()]
+
+            # Enforce edge/hub mute privacy immediately before KNX & ETS checks
+            tech_dict, knx_dict = prune_muted_telemetry(tech_dict, knx_dict, unmon_list)
 
             raw_gw_ip = str(knx_dict.get('gateway_ip') or '').strip()
             is_knx_configured = bool(
@@ -15316,8 +15615,10 @@ PersistentKeepalive = 25
                                 s_v['exhausted'] = True
                                 s_v['attempts'] = max(5, s_v.get('attempts', 5))
                     tech_dict['self_healing'] = sh_data
+                    tech_dict, knx_dict = prune_muted_telemetry(tech_dict, knx_dict, unmon_list)
             elif body.get('self_healing') and isinstance(body.get('self_healing'), dict):
                 tech_dict['self_healing'] = body.get('self_healing')
+                tech_dict, knx_dict = prune_muted_telemetry(tech_dict, knx_dict, unmon_list)
 
             # Capture Autonomous Self-Healing Engine telemetry
             sh_data = tech_dict.get('self_healing')
@@ -15338,13 +15639,6 @@ PersistentKeepalive = 25
 
             pending_bk = client.get('pending_backup')
             pending_cmd = client.get('pending_command')
-            unmon_val = client.get('unmonitored_integrations')
-            try:
-                unmon_list = json.loads(unmon_val) if isinstance(unmon_val, str) else (unmon_val or [])
-            except Exception:
-                unmon_list = []
-            if body.get('local_unmonitored_sync') and isinstance(body.get('unmonitored_integrations'), list):
-                unmon_list = [str(x).strip() for x in body['unmonitored_integrations'] if str(x).strip()]
 
             # Autonomous Boot Slot Recovery & Slot B Identification (§3.D.5)
             boot_slot = str(sys_dict.get('boot_slot') or '').upper()
@@ -15771,11 +16065,11 @@ PersistentKeepalive = 25
                 self.send_json(500, {'error': str(e)})
             return
 
-        # 20.1a0 Reset Hardware Binding (Dealer/Manufacturer RMA support)
+        # 20.1a0 Reset Hardware Binding (Manufacturer HQ RMA support only)
         elif parsed.path == '/api/clients/reset_hardware_binding':
             user = self.get_authenticated_user()
-            if not user or user.get('role') not in ('manufacturer', 'dealer'):
-                self.send_json(403, {'error': 'Dealer or Manufacturer authorization required'})
+            if not user or user.get('role') != 'manufacturer':
+                self.send_json(403, {'error': 'Manufacturer HQ authorization required'})
                 return
             try:
                 content_length = int(self.headers.get('Content-Length', 0))
@@ -16007,7 +16301,7 @@ PersistentKeepalive = 25
                 with DB_LOCK:
                     conn = get_db_connection()
                     cur = conn.cursor()
-                    cur.execute("SELECT auth_secret FROM clients WHERE client_id = ?", (client_id,))
+                    cur.execute("SELECT auth_secret, technologies_json, knx_json, knx_ip, knx_port, ets_port FROM clients WHERE client_id = ?", (client_id,))
                     row = cur.fetchone()
                     if not row:
                         conn.close()
@@ -16019,9 +16313,31 @@ PersistentKeepalive = 25
                         self.send_json(403, {'error': 'Unauthorized'})
                         return
                     clean_unmon = sorted(list({str(x).strip() for x in unmon if str(x).strip()}))
-                    conn.execute("UPDATE clients SET unmonitored_integrations = ? WHERE client_id = ?", (json.dumps(clean_unmon), client_id))
+                    try:
+                        cur_tech = json.loads(row['technologies_json'] or '{}')
+                    except Exception:
+                        cur_tech = {}
+                    try:
+                        cur_knx = json.loads(row['knx_json'] or '{}')
+                    except Exception:
+                        cur_knx = {}
+                    cur_tech, cur_knx = prune_muted_telemetry(cur_tech, cur_knx, clean_unmon)
+                    knx_muted_now = _is_hub_item_muted({x.lower() for x in clean_unmon}, 'knx')
+                    next_knx_ip = None if knx_muted_now else row['knx_ip']
+                    next_knx_port = None if knx_muted_now else row['knx_port']
+                    had_ets_port = bool(row['ets_port'])
+                    conn.execute(
+                        "UPDATE clients SET unmonitored_integrations = ?, technologies_json = ?, knx_json = ?, knx_ip = ?, knx_port = ? WHERE client_id = ?",
+                        (json.dumps(clean_unmon), json.dumps(cur_tech), json.dumps(cur_knx), next_knx_ip, next_knx_port, client_id),
+                    )
                     conn.commit()
                     conn.close()
+                if knx_muted_now and had_ets_port:
+                    try:
+                        release_ets_port(client_id)
+                        sync_ets_nat_rules()
+                    except Exception:
+                        pass
                 self.send_json(200, {'ok': True, 'unmonitored_integrations': clean_unmon})
             except Exception as e:
                 self.send_json(500, {'error': str(e)})
