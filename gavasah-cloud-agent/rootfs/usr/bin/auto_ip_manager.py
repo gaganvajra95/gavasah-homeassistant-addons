@@ -69,6 +69,14 @@ SKIP_DOMAINS = {
     "mcp",
 }
 
+DUAL_NIC_DOMAINS = {
+    "apple_tv", "samsungtv", "webostv", "lg_webos", "lg_soundbar",
+    "braviatv", "androidtv", "androidtv_remote", "denonavr", "marantz",
+    "onkyo", "yamaha", "yamaha_musiccast", "heos", "sonos", "bluesound",
+    "roku", "kodi", "plex", "homekit_controller", "philips_js",
+    "vizio", "panasonic_viera", "firetv",
+}
+
 DEFAULT_DOMAIN_PORTS = {
     "esphome": 6053,
     "onvif": 80,
@@ -238,25 +246,24 @@ def _extract_ip_and_field(entry):
 
 
 def _build_device_registry_mac_maps(storage_dir):
-    """Maps config_entry_id -> MAC (only when unambiguous) and configuration_url IP -> MAC."""
+    """Maps config_entry_id -> primary MAC and same-device multi-NIC MACs (when entry owns 1 device)."""
     macs_per_eid = {}
+    devs_per_eid = {}
     by_url_ip = {}
     dr_path = os.path.join(storage_dir, "core.device_registry")
     if not os.path.exists(dr_path):
-        return {}, by_url_ip
+        return {}, {}, by_url_ip
     try:
         dr = _load_json(dr_path, {})
         for dev in dr.get("data", {}).get("devices", []):
             if not isinstance(dev, dict):
                 continue
-            mac = ""
+            dev_macs = []
             for conn in dev.get("connections") or []:
                 if isinstance(conn, (list, tuple)) and len(conn) >= 2 and str(conn[0]).lower() == "mac":
-                    mac = normalize_mac(str(conn[1]))
-                    if mac:
-                        break
-            if not mac:
-                continue
+                    nm = normalize_mac(str(conn[1]))
+                    if nm and nm not in dev_macs:
+                        dev_macs.append(nm)
             ce_ids = set(dev.get("config_entries") or [])
             pce = dev.get("primary_config_entry")
             if pce:
@@ -266,49 +273,79 @@ def _build_device_registry_mac_maps(storage_dir):
                 ce_ids.update(sub_map.keys())
             for eid in ce_ids:
                 if eid:
-                    macs_per_eid.setdefault(eid, set()).add(mac)
+                    devs_per_eid[eid] = devs_per_eid.get(eid, 0) + 1
+                    if dev_macs:
+                        macs_per_eid.setdefault(eid, set()).update(dev_macs)
+            if not dev_macs:
+                continue
             cu = str(dev.get("configuration_url") or "")
-            if cu:
+            if cu and len(dev_macs) == 1:
                 m = IPV4_RE.search(cu)
                 if m and _is_valid_device_ipv4(m.group(1)):
-                    by_url_ip.setdefault(m.group(1), set()).add(mac)
+                    by_url_ip.setdefault(m.group(1), set()).add(dev_macs[0])
     except Exception:
         pass
-    # Only bind entry_id -> MAC via device_registry when an entry owns exactly 1 distinct MAC
-    # (prevents controllers/hubs like tplink_omada from inheriting managed client MACs).
-    by_entry_id = {eid: next(iter(ms)) for eid, ms in macs_per_eid.items() if len(ms) == 1}
+    # Bind MACs only when the config entry owns exactly 1 device record in device_registry
+    # (supports dual-NIC LAN+Wi-Fi on one device while blocking hubs like tplink_omada).
+    by_entry_id = {
+        eid: next(iter(ms))
+        for eid, ms in macs_per_eid.items()
+        if devs_per_eid.get(eid, 0) == 1 and len(ms) == 1
+    }
+    alt_macs_by_eid = {
+        eid: sorted(ms)
+        for eid, ms in macs_per_eid.items()
+        if devs_per_eid.get(eid, 0) == 1 and 1 <= len(ms) <= 4
+    }
     clean_by_url_ip = {ip: next(iter(ms)) for ip, ms in by_url_ip.items() if len(ms) == 1}
-    return by_entry_id, clean_by_url_ip
+    return by_entry_id, alt_macs_by_eid, clean_by_url_ip
 
 
-def _resolve_entry_mac(entry, reg_ip, by_entry_id, by_url_ip, learned_macs):
-    """Resolves the device MAC address using config fields, unique_id, device_registry, or learned ARP."""
+def _resolve_entry_mac(entry, reg_ip, by_entry_id, alt_macs_by_eid, by_url_ip, learned_macs):
+    """Resolves primary MAC + any known multi-interface (LAN/Wi-Fi) alternate MACs."""
     eid = str(entry.get("entry_id") or "").strip()
+    primary = ""
+    source = ""
+    alt_set = list(alt_macs_by_eid.get(eid, []))
+
+    learned = learned_macs.get(eid) if isinstance(learned_macs, dict) else None
+    if isinstance(learned, dict):
+        for am in learned.get("alt_macs") or []:
+            nam = normalize_mac(str(am or ""))
+            if nam and nam not in alt_set:
+                alt_set.append(nam)
+
     for sec_name in ("data", "options"):
         sec = entry.get(sec_name)
         if isinstance(sec, dict):
             for k in ("mac", "mac_address"):
                 mac = normalize_mac(str(sec.get(k) or ""))
                 if mac:
-                    return mac, "config"
+                    primary, source = mac, "config"
+                    break
+        if primary:
+            break
 
-    uid_mac = normalize_mac(str(entry.get("unique_id") or ""))
-    if uid_mac:
-        return uid_mac, "unique_id"
+    if not primary:
+        uid_mac = normalize_mac(str(entry.get("unique_id") or ""))
+        if uid_mac:
+            primary, source = uid_mac, "unique_id"
 
-    if eid in by_entry_id:
-        return by_entry_id[eid], "device_registry"
+    if not primary and eid in by_entry_id:
+        primary, source = by_entry_id[eid], "device_registry"
 
-    if reg_ip and reg_ip in by_url_ip:
-        return by_url_ip[reg_ip], "device_url"
+    if not primary and reg_ip and reg_ip in by_url_ip:
+        primary, source = by_url_ip[reg_ip], "device_url"
 
-    learned = learned_macs.get(eid) if isinstance(learned_macs, dict) else None
-    if isinstance(learned, dict):
+    if not primary and isinstance(learned, dict):
         lmac = normalize_mac(str(learned.get("mac") or ""))
         if lmac:
-            return lmac, "learned_arp"
+            primary, source = lmac, "learned_arp"
 
-    return "", ""
+    if primary and primary not in alt_set:
+        alt_set.insert(0, primary)
+
+    return primary, source, alt_set
 
 
 def _read_config_entries_raw(storage_dir):
@@ -590,7 +627,7 @@ def scan_network_and_devices(log_fn=None):
             storage_dir = resolve_storage_dir()
             entries = _read_config_entries_raw(storage_dir)
             live_states = _get_live_entry_states()
-            by_eid, by_url_ip = _build_device_registry_mac_maps(storage_dir)
+            by_eid, alt_macs_by_eid, by_url_ip = _build_device_registry_mac_maps(storage_dir)
             cfg = load_auto_ip_config()
             enabled_map = cfg.get("enabled_entries", {})
             state_doc = load_auto_ip_state()
@@ -610,7 +647,7 @@ def scan_network_and_devices(log_fn=None):
                 reg_ip, sec_name, ip_field, probe_port = _extract_ip_and_field(entry)
                 if not reg_ip:
                     continue
-                mac, mac_source = _resolve_entry_mac(entry, reg_ip, by_eid, by_url_ip, learned_macs)
+                mac, mac_source, alt_macs = _resolve_entry_mac(entry, reg_ip, by_eid, alt_macs_by_eid, by_url_ip, learned_macs)
                 candidates.append({
                     "entry_id": eid,
                     "name": str(entry.get("title") or "").strip() or dom.replace("_", " ").title(),
@@ -622,6 +659,7 @@ def scan_network_and_devices(log_fn=None):
                     "probe_port": probe_port,
                     "mac": mac,
                     "mac_source": mac_source,
+                    "alt_macs": alt_macs,
                 })
                 target_probes.append((reg_ip, probe_port))
 
@@ -680,20 +718,52 @@ def scan_network_and_devices(log_fn=None):
                 live_ip = None
                 status = "offline"
                 reason = ""
+                alt_macs = list(c.get("alt_macs") or [])
 
-                if mac:
-                    found_ip = best_ip_by_mac.get(mac)
+                if mac or alt_macs:
+                    search_macs = [m for m in ([mac] + alt_macs) if m]
+                    matched_mac = ""
+                    found_ip = None
+                    for cand_mac in dict.fromkeys(search_macs):
+                        ip_hit = best_ip_by_mac.get(cand_mac)
+                        if ip_hit:
+                            found_ip = ip_hit
+                            matched_mac = cand_mac
+                            break
                     if found_ip:
                         live_ip = found_ip
                         status = "online"
+                        if matched_mac and matched_mac != mac:
+                            mac = matched_mac
                         if found_ip != reg_ip:
                             reason = f"MAC detected at new IP {found_ip} (was {reg_ip})"
                     elif not reg_alive:
                         status = "offline"
                         reason = f"Device unreachable at {reg_ip}"
-                    elif reg_arp_mac and reg_arp_mac != mac:
-                        status = "offline"
-                        reason = f"IP {reg_ip} now belongs to MAC {reg_arp_mac}"
+                    elif reg_arp_mac and reg_arp_mac not in search_macs:
+                        is_locally_admin_uid = False
+                        try:
+                            if mac and (int(mac.split(":")[0], 16) & 2) != 0:
+                                is_locally_admin_uid = True
+                        except Exception:
+                            pass
+                        # Dual-NIC LAN+Wi-Fi devices (e.g. Apple TV) switch active MAC without changing HA integration state
+                        if (
+                            c["ha_state"] == "loaded"
+                            and reg_arp_mac not in explicit_macs
+                            and (c["domain"] in DUAL_NIC_DOMAINS or is_locally_admin_uid)
+                        ):
+                            live_ip = reg_ip
+                            status = "online"
+                            learned_entry = learned_macs.get(eid) if isinstance(learned_macs.get(eid), dict) else {}
+                            stored_alts = [m for m in dict.fromkeys([mac] + list(learned_entry.get("alt_macs") or []) + [reg_arp_mac]) if m]
+                            learned_macs[eid] = {"mac": reg_arp_mac, "ip": reg_ip, "alt_macs": stored_alts, "updated_at": now_ts}
+                            learned_changed = True
+                            mac = reg_arp_mac
+                            mac_source = "dual_nic_arp"
+                        else:
+                            status = "offline"
+                            reason = f"IP {reg_ip} now belongs to MAC {reg_arp_mac}"
                     else:
                         # Cross-VLAN L3 reachable device with known MAC from HA config
                         live_ip = reg_ip

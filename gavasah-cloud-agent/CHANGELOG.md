@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.11] - 2026-12-06
+### Fixed
+- Supported dual-interface (LAN + Wi-Fi) devices (such as Apple TV, smart TVs, and AVRs) in **Auto IP Address** (`auto_ip_manager.py`): when a device switches interfaces at a reachable IP while HA reports `loaded`, records the active interface MAC as an alternate MAC so it reports `online` and tracks future DHCP IP changes across both LAN and Wi-Fi interfaces.
+
 ## [1.5.10] - 2026-12-06
 ### Added
 - Detected **Node-RED** (`nodered`) Supervisor add-on and Home Assistant integration telemetry for Dealer Hub visibility.
