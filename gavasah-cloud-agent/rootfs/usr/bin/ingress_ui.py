@@ -423,6 +423,28 @@ function renderSection(title, items) {
   return `<div class="section"><div class="section-title"><span>${esc(title)}</span><span style="color:#64748b;font-size:11px;">${items.length} item(s)</span></div>${rows}</div>`;
 }
 
+function renderGroupedCoreSections(coreItems) {
+  if (!coreItems || !coreItems.length) return '';
+  const grouped = {};
+  for (const it of coreItems) {
+    const dom = (it.category || 'other').toLowerCase();
+    if (!grouped[dom]) grouped[dom] = [];
+    grouped[dom].push(it);
+  }
+  const keys = Object.keys(grouped).sort((a, b) => groupLabel(a).localeCompare(groupLabel(b)));
+  const cards = keys.map(dom => {
+    const list = [...grouped[dom]].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    return renderSection(`${groupLabel(dom)}`, list);
+  }).join('');
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin:20px 4px 10px;">
+      <span style="font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.8px;color:var(--muted);">Other Integrations &amp; Devices</span>
+      <span style="font-size:11px;color:#64748b;">${keys.length} integration(s) &bull; ${coreItems.length} item(s)</span>
+    </div>
+    ${cards}
+  `;
+}
+
 function renderHealingTab(data) {
   const items = data.items || [];
   const z2mItems = items.filter(i => i.group === 'zigbee');
@@ -446,7 +468,7 @@ function renderHealingTab(data) {
     ${renderSection('Automation Subsystems (KNX, Matter, Lutron, HVAC)', subsysItems)}
     ${renderSection('TVs, Audio & Media Systems (Per-Device Mute)', mediaItems)}
     ${renderSection('Installed Add-ons', addonItems)}
-    ${renderSection('Other Integrations & Devices', coreItems)}
+    ${renderGroupedCoreSections(coreItems)}
   `;
 }
 

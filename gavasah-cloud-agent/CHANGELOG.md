@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.8] - 2026-12-06
+### Changed
+- Grouped items under **Other Integrations & Devices** in the **Auto Healing & Alerts** tab by integration domain (`ESPHome`, `Broadlink`, `WiZ`, `ONVIF`, etc.).
+
 ## [1.5.7] - 2026-12-06
 ### Changed
 - Grouped devices in **Auto IP Address** tab into collapsible/titled sections by Home Assistant integration (ESPHome, Broadlink, WiZ, ONVIF, etc.).
