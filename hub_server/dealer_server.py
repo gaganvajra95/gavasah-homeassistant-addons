@@ -1030,23 +1030,11 @@ def init_sqlite_database():
             conn.execute("ALTER TABLE gateway_devices ADD COLUMN device_type TEXT DEFAULT 'standard'")
             conn.commit()
 
-        # Isolate testing6 (temp-testing-6-direct) as knx_ip, and transfer all other gateways to standard
+        # Backfill missing device_type only without overwriting user-initiated knx_ip gateways on restart
         conn.execute("""
-            UPDATE gateway_devices 
-            SET device_type = 'knx_ip', 
-                model = 'GAVASAH-GW-01', 
-                rebranded_title = 'GAVASAH KNX IP Router', 
-                knx_loopback_locked = 1 
-            WHERE linked_client_id = 'temp-testing-6-direct' OR serial_number = 'ET:XQ:7L:GW:PX:D0'
-        """)
-        conn.execute("""
-            UPDATE gateway_devices 
-            SET device_type = 'standard', 
-                model = 'GAVASAH-GW', 
-                rebranded_title = 'GAVASAH Smart Gateway', 
-                knx_loopback_locked = 0 
-            WHERE (linked_client_id != 'temp-testing-6-direct' OR linked_client_id IS NULL) 
-              AND (serial_number != 'ET:XQ:7L:GW:PX:D0')
+            UPDATE gateway_devices
+            SET device_type = 'standard'
+            WHERE device_type IS NULL OR device_type = ''
         """)
         conn.commit()
 
