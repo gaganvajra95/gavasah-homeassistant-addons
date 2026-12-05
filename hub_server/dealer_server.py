@@ -4006,9 +4006,9 @@ HTML_PAGE = """<!DOCTYPE html>
             border: 1px solid rgba(56, 189, 248, 0.3);
         }
         .tech-zigbee {
-            background: rgba(245, 158, 11, 0.12);
-            color: #fbbf24;
-            border: 1px solid rgba(245, 158, 11, 0.3);
+            background: rgba(16, 185, 129, 0.12);
+            color: #34d399;
+            border: 1px solid rgba(16, 185, 129, 0.35);
         }
         .tech-lutron {
             background: rgba(192, 132, 252, 0.12);
