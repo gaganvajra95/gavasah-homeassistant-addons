@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.10] - 2026-12-06
+### Added
+- Detected **Node-RED** (`nodered`) Supervisor add-on and Home Assistant integration telemetry for Dealer Hub visibility.
+
+### Changed
+- Emitted sanitized `muted` stubs for muted subsystems, Z2M instances, and integrations (stripping IPs, errors, and live probe payloads) so Dealer Dashboard displays them cleanly as `(Muted)` without leaking faults or sensor telemetry.
+
 ## [1.5.9] - 2026-12-06
 ### Added
 - Reported all non-system Home Assistant integrations (`core_integrations`) to Dealer Hub combining Core entry state and live LAN reachability from `auto_ip_manager` (detecting offline LAN devices even when HA Core still reports `loaded`).

@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.9"
+ADDON_VERSION = "1.5.10"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 60
 STABILIZATION_SEC = 300
@@ -74,7 +74,7 @@ SYSTEM_SKIP_DOMAINS = {
 DEDICATED_SUBSYSTEM_DOMAINS = {
     "knx", "lutron", "lutron_caseta", "lutron_homeworks",
     "matter", "coolmaster", "coolmasternet", "coolautomation",
-    "zha", "zigbee",
+    "zha", "zigbee", "nodered",
 }
 
 
@@ -834,7 +834,7 @@ def run_autonomous_self_healing_engine(tech_data, opts):
 
         # 1. KNX
         knx = tech_data.get("knx", {})
-        if knx.get("configured") and knx.get("reason") != "no_knx_integration":
+        if knx.get("configured") and not knx.get("muted") and knx.get("reason") != "no_knx_integration":
             subsystem_checks["knx"] = not bool(knx.get("reachable"))
 
         # 2. CoolMaster
@@ -1751,7 +1751,7 @@ def detect_all_technologies(opts, filter_muted=True):
     unmonitored = set(get_unmonitored_integrations())
     core_entries = get_ha_config_entries()
 
-    # 1. KNX Auto-Detection (completely hide if muted during telemetry collection)
+    # 1. KNX Auto-Detection (when muted, emit clean muted stub without probing or IP leakage)
     active_knx_entries = [
         e for e in core_entries
         if isinstance(e, dict) and str(e.get("domain", "")).lower() == "knx" and not is_entry_ignored_or_disabled(e)
@@ -1760,22 +1760,10 @@ def detect_all_technologies(opts, filter_muted=True):
         bool(active_knx_entries) and all(_is_item_muted(unmonitored, "knx", e.get("entry_id")) for e in active_knx_entries)
     )
     if knx_muted:
-        if filter_muted:
-            knx_info = {
-                "configured": False,
-                "reachable": False,
-                "reason": "no_knx_integration",
-                "system_type": "non_knx",
-                "gateway_ip": "",
-                "gateway_port": None,
-                "status": "not_configured",
-                "offline_reason": "",
-            }
-        else:
-            knx_info = {"configured": True, "reachable": True, "muted": True, "status": "muted", "offline_reason": ""}
+        knx_info = {"configured": True, "reachable": True, "muted": True, "status": "muted", "offline_reason": ""}
     else:
         knx_info = auto_detect_knx_gateway(opts)
-    if filter_muted and knx_muted:
+    if knx_muted:
         pass
     elif knx_info.get("configured") and knx_info.get("reachable"):
         knx_info["status"] = "online"
@@ -1791,7 +1779,7 @@ def detect_all_technologies(opts, filter_muted=True):
         knx_info["status"] = "not_configured"
         knx_info["offline_reason"] = "No KNX integration configured on this gateway"
 
-    # 2. Zigbee: Detect ALL Zigbee2MQTT Add-on instances separately with per-instance mute
+    # 2. Zigbee: Detect ALL Zigbee2MQTT Add-on instances separately with per-instance mute stubs
     zigbee_global_muted = _is_item_muted(unmonitored, "zigbee")
     z2m_instances = []
     for a in addons_list:
@@ -1800,7 +1788,15 @@ def detect_all_technologies(opts, filter_muted=True):
         if "zigbee2mqtt" in slug or "zigbee2mqtt" in name or "zigbee 2 mqtt" in name:
             zkey = f"z2m_{slug}"
             is_muted = zigbee_global_muted or _is_item_muted(unmonitored, "zigbee", extra_keys=(zkey, slug, f"addon_{slug}"))
-            if filter_muted and is_muted:
+            if is_muted:
+                z2m_instances.append({
+                    "name": a.get("name", "Zigbee2MQTT"),
+                    "slug": a.get("slug", ""),
+                    "key": zkey,
+                    "muted": True,
+                    "status": "muted",
+                    "offline_reason": "",
+                })
                 continue
             is_running = (a.get("state") == "started")
             z2m_instances.append({
@@ -1809,10 +1805,10 @@ def detect_all_technologies(opts, filter_muted=True):
                 "key": zkey,
                 "version": a.get("version", ""),
                 "state": a.get("state", "unknown"),
-                "muted": is_muted,
+                "muted": False,
                 "running": is_running,
-                "status": "muted" if is_muted else ("online" if is_running else "offline"),
-                "offline_reason": "" if (is_muted or is_running) else f"Container state: {a.get('state', 'stopped')}"
+                "status": "online" if is_running else "offline",
+                "offline_reason": "" if is_running else f"Container state: {a.get('state', 'stopped')}"
             })
 
     # Check native ZHA (Zigbee Home Automation)
@@ -1820,9 +1816,12 @@ def detect_all_technologies(opts, filter_muted=True):
         e for e in core_entries
         if isinstance(e, dict) and str(e.get("domain", "")).lower() == "zha" and not is_entry_ignored_or_disabled(e)
     ]
-    if filter_muted:
-        zha_entries = [e for e in zha_entries if not (zigbee_global_muted or _is_item_muted(unmonitored, "zha", e.get("entry_id"), extra_keys=("zigbee",)))]
-    zha_detected = len(zha_entries) > 0
+    zha_unmuted_entries = [
+        e for e in zha_entries
+        if not (zigbee_global_muted or _is_item_muted(unmonitored, "zha", e.get("entry_id"), extra_keys=("zigbee",)))
+    ]
+    zha_detected = len(zha_entries) > 0 if not filter_muted else len(zha_unmuted_entries) > 0
+    zha_muted = bool(zha_entries) and (len(zha_unmuted_entries) == 0)
 
     zigbee_status = "not_configured"
     zigbee_offline_reason = ""
@@ -1866,8 +1865,10 @@ def detect_all_technologies(opts, filter_muted=True):
         pass
 
     lutron_entries = []
+    all_lutron_entries = []
     failed_core_entries = []
     core_integrations = {}
+    muted_domain_counts = {}
     failed_ha_states = {"setup_error", "setup_retry", "migration_error", "not_loaded", "failed_unload"}
 
     for e in core_entries:
@@ -1880,8 +1881,9 @@ def detect_all_technologies(opts, filter_muted=True):
         if not domain:
             continue
 
-        # Track Lutron integrations (skip if muted individually or globally)
+        # Track Lutron integrations (skip detailed entry data if muted individually or globally)
         if domain in ("lutron", "lutron_caseta", "lutron_homeworks"):
+            all_lutron_entries.append(e)
             if not _is_item_muted(unmonitored, domain, eid, extra_keys=("lutron",)):
                 lutron_entries.append({
                     "entry_id": e.get("entry_id"),
@@ -1896,7 +1898,8 @@ def detect_all_technologies(opts, filter_muted=True):
             continue
 
         is_core_muted = _is_item_muted(unmonitored, domain, eid)
-        if filter_muted and is_core_muted:
+        if is_core_muted:
+            muted_domain_counts[domain] = muted_domain_counts.get(domain, 0) + 1
             continue
 
         aip = auto_ip_by_eid.get(eid) if eid else None
@@ -1958,6 +1961,20 @@ def detect_all_technologies(opts, filter_muted=True):
         else:
             dom_info["status"] = "offline"
 
+    for dom, m_cnt in muted_domain_counts.items():
+        if dom in core_integrations:
+            core_integrations[dom]["muted_count"] = m_cnt
+        else:
+            core_integrations[dom] = {
+                "muted": True,
+                "status": "muted",
+                "total": m_cnt,
+                "muted_count": m_cnt,
+                "online": 0,
+                "offline": 0,
+                "entries": [],
+            }
+
     lutron_status = "not_configured"
     lutron_offline_reason = ""
     if lutron_entries:
@@ -1991,15 +2008,17 @@ def detect_all_technologies(opts, filter_muted=True):
         else:
             lutron_status = "online"
 
+    lutron_muted = bool(all_lutron_entries) and (len(lutron_entries) == 0)
     lutron_info = {
-        "detected": len(lutron_entries) > 0,
-        "type": lutron_entries[0]["domain"].replace("_", " ").title() if lutron_entries else "None",
+        "detected": len(lutron_entries) > 0 or lutron_muted,
+        "type": lutron_entries[0]["domain"].replace("_", " ").title() if lutron_entries else ("Muted" if lutron_muted else "None"),
         "entries": lutron_entries,
-        "status": lutron_status,
-        "offline_reason": lutron_offline_reason
+        "muted": lutron_muted,
+        "status": "muted" if lutron_muted else lutron_status,
+        "offline_reason": "" if lutron_muted else lutron_offline_reason
     }
 
-    # 4. Matter Subsystem Detection (omit completely if muted when filter_muted=True)
+    # 4. Matter Subsystem Detection (when muted, emit clean muted stub without container errors)
     matter_addon_keys = []
     for a in addons_list:
         slug = str(a.get("slug", "")).lower()
@@ -2016,18 +2035,17 @@ def detect_all_technologies(opts, filter_muted=True):
 
     matter_detected = False
     matter_state = "not_installed"
-    if not (filter_muted and matter_muted):
-        for a in addons_list:
-            slug = str(a.get("slug", "")).lower()
-            name = str(a.get("name", "")).lower()
-            if "matter" in slug or "matter" in name:
-                matter_detected = True
-                matter_state = a.get("state", "unknown")
-                break
-
-        if not matter_detected and matter_entries:
+    for a in addons_list:
+        slug = str(a.get("slug", "")).lower()
+        name = str(a.get("name", "")).lower()
+        if "matter" in slug or "matter" in name:
             matter_detected = True
-            matter_state = "configured"
+            matter_state = "muted" if matter_muted else a.get("state", "unknown")
+            break
+
+    if not matter_detected and matter_entries:
+        matter_detected = True
+        matter_state = "muted" if matter_muted else "configured"
 
     matter_status = "not_configured"
     matter_offline_reason = ""
@@ -2044,31 +2062,94 @@ def detect_all_technologies(opts, filter_muted=True):
 
     matter_info = {
         "detected": matter_detected,
+        "muted": matter_muted if matter_detected else False,
         "state": matter_state,
         "status": matter_status,
         "offline_reason": matter_offline_reason
     }
 
+    # 4b. Node-RED Subsystem Detection (Add-on and/or integration, with muted stub support)
+    nodered_addon = next(
+        (
+            a for a in addons_list
+            if "nodered" in str(a.get("slug", "")).lower()
+            or "node-red" in str(a.get("slug", "")).lower()
+            or "nodered" in str(a.get("name", "")).lower()
+            or "node-red" in str(a.get("name", "")).lower()
+        ),
+        None,
+    )
+    nodered_entries = [
+        e for e in core_entries
+        if isinstance(e, dict) and str(e.get("domain", "")).lower() == "nodered" and not is_entry_ignored_or_disabled(e)
+    ]
+    nr_keys = []
+    if nodered_addon:
+        nslug = str(nodered_addon.get("slug", "")).lower()
+        nr_keys.extend([nslug, f"addon_{nslug}"])
+    nodered_muted = _is_item_muted(unmonitored, "nodered", extra_keys=nr_keys) or (
+        bool(nodered_entries) and all(_is_item_muted(unmonitored, "nodered", e.get("entry_id")) for e in nodered_entries)
+    )
+    nodered_detected = bool(nodered_addon or nodered_entries)
+    if nodered_detected and nodered_muted:
+        nodered_info = {
+            "detected": True,
+            "muted": True,
+            "slug": nodered_addon.get("slug", "") if nodered_addon else "",
+            "state": "muted",
+            "status": "muted",
+            "offline_reason": "",
+        }
+    elif nodered_addon:
+        nr_state = str(nodered_addon.get("state") or "unknown").lower()
+        nr_up = nr_state in ("started", "running")
+        nodered_info = {
+            "detected": True,
+            "muted": False,
+            "slug": nodered_addon.get("slug", ""),
+            "version": nodered_addon.get("version", ""),
+            "state": nr_state,
+            "status": "online" if nr_up else "offline",
+            "offline_reason": "" if nr_up else f"Node-RED add-on state: {nr_state}",
+        }
+    elif nodered_entries:
+        failed_nr = [e for e in nodered_entries if str(e.get("state") or "loaded") in failed_ha_states]
+        nr_up = len(failed_nr) == 0
+        nodered_info = {
+            "detected": True,
+            "muted": False,
+            "slug": "",
+            "version": "",
+            "state": "loaded" if nr_up else str(failed_nr[0].get("state") or "error"),
+            "status": "online" if nr_up else "offline",
+            "offline_reason": "" if nr_up else (failed_nr[0].get("reason") or f"Node-RED integration {failed_nr[0].get('state')}"),
+        }
+    else:
+        nodered_info = {"detected": False, "state": "not_installed", "status": "not_configured", "offline_reason": ""}
+
     # 5. CoolMaster Subsystem Detection (CoolMasterNet / CoolAutomation HVAC)
     coolmaster_entries = []
+    all_cm_entries = []
     for e in core_entries:
         if not isinstance(e, dict) or is_entry_ignored_or_disabled(e):
             continue
         domain = str(e.get("domain") or "").strip().lower()
         eid = str(e.get("entry_id") or "").strip()
-        if domain in ("coolmaster", "coolmasternet", "coolautomation") and not _is_item_muted(unmonitored, domain, eid, extra_keys=("coolmaster",)):
-            data = e.get("data", {})
-            host = data.get("host") or ""
-            port = data.get("port") or 10102
-            coolmaster_entries.append({
-                "entry_id": e.get("entry_id"),
-                "domain": domain,
-                "title": e.get("title", "CoolMasterNet HVAC"),
-                "host": host,
-                "port": port,
-                "state": e.get("state", "loaded"),
-                "reason": e.get("reason", "")
-            })
+        if domain in ("coolmaster", "coolmasternet", "coolautomation"):
+            all_cm_entries.append(e)
+            if not _is_item_muted(unmonitored, domain, eid, extra_keys=("coolmaster",)):
+                data = e.get("data", {})
+                host = data.get("host") or ""
+                port = data.get("port") or 10102
+                coolmaster_entries.append({
+                    "entry_id": e.get("entry_id"),
+                    "domain": domain,
+                    "title": e.get("title", "CoolMasterNet HVAC"),
+                    "host": host,
+                    "port": port,
+                    "state": e.get("state", "loaded"),
+                    "reason": e.get("reason", "")
+                })
 
     coolmaster_status = "not_configured"
     coolmaster_offline_reason = ""
@@ -2104,12 +2185,14 @@ def detect_all_technologies(opts, filter_muted=True):
         else:
             coolmaster_status = "online"
 
+    coolmaster_muted = bool(all_cm_entries) and (len(coolmaster_entries) == 0)
     coolmaster_info = {
-        "detected": len(coolmaster_entries) > 0,
+        "detected": len(coolmaster_entries) > 0 or coolmaster_muted,
         "type": "CoolMasterNet",
         "entries": coolmaster_entries,
-        "status": coolmaster_status,
-        "offline_reason": coolmaster_offline_reason
+        "muted": coolmaster_muted,
+        "status": "muted" if coolmaster_muted else coolmaster_status,
+        "offline_reason": "" if coolmaster_muted else coolmaster_offline_reason
     }
 
     return {
@@ -2117,6 +2200,7 @@ def detect_all_technologies(opts, filter_muted=True):
         "zigbee": zigbee_info,
         "lutron": lutron_info,
         "matter": matter_info,
+        "nodered": nodered_info,
         "coolmaster": coolmaster_info,
         "core_integrations": core_integrations,
         "failed_core_entries": failed_core_entries
@@ -2481,8 +2565,8 @@ def publish_local_entities(payload):
         }
     )
 
-    # 3. KNX Gateway Binary Sensor & Latency (Only published if KNX is configured)
-    if knx_info.get("configured", False):
+    # 3. KNX Gateway Binary Sensor & Latency (Only published if KNX is configured and unmuted)
+    if knx_info.get("configured", False) and not knx_info.get("muted", False):
         knx_ok = knx_info.get("reachable", False)
         update_ha_state(
             "binary_sensor.gavasah_knx_gateway",

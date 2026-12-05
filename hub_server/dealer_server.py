@@ -253,26 +253,34 @@ def prune_muted_telemetry(tech_dict, knx_dict, unmon_list):
         knx_dict = {
             'configured': False,
             'reachable': False,
-            'reason': 'no_knx_integration',
+            'muted': True,
+            'reason': 'muted_at_edge',
             'gateway_ip': None,
             'gateway_port': None,
         }
-        if 'knx' in tech_dict:
-            tech_dict['knx'] = dict(knx_dict)
+        tech_dict['knx'] = {'configured': True, 'reachable': True, 'muted': True, 'status': 'muted', 'offline_reason': ''}
 
     if 'zigbee' in tech_dict and isinstance(tech_dict['zigbee'], dict):
         z = tech_dict['zigbee']
         if _is_hub_item_muted(unmon_set, 'zigbee'):
+            raw_inst = z.get('instances') or []
+            muted_inst = [
+                {'name': i.get('name', 'Zigbee2MQTT'), 'slug': i.get('slug', ''), 'key': i.get('key', ''), 'muted': True, 'status': 'muted', 'offline_reason': ''}
+                for i in raw_inst if isinstance(i, dict)
+            ]
             tech_dict['zigbee'] = {
-                'detected': False, 'type': 'None', 'count': 0,
-                'instances': [], 'zha_detected': False,
-                'status': 'not_configured', 'offline_reason': '',
+                'detected': bool(muted_inst or z.get('zha_detected')), 'muted': True,
+                'type': z.get('type', 'Zigbee2MQTT'), 'count': len(muted_inst),
+                'instances': muted_inst, 'zha_detected': False,
+                'status': 'muted', 'offline_reason': '',
             }
         else:
             raw_inst = z.get('instances') or []
-            clean_inst = [
-                i for i in raw_inst
-                if isinstance(i, dict) and not i.get('muted') and not _is_hub_item_muted(
+            clean_inst = []
+            for i in raw_inst:
+                if not isinstance(i, dict):
+                    continue
+                is_imuted = bool(i.get('muted')) or _is_hub_item_muted(
                     unmon_set, 'zigbee',
                     extra_keys=(
                         i.get('key'),
@@ -281,17 +289,31 @@ def prune_muted_telemetry(tech_dict, knx_dict, unmon_list):
                         f"addon_{str(i.get('slug', '')).lower()}" if i.get('slug') else '',
                     ),
                 )
-            ]
+                if is_imuted:
+                    clean_inst.append({
+                        'name': i.get('name', 'Zigbee2MQTT'),
+                        'slug': i.get('slug', ''),
+                        'key': i.get('key', ''),
+                        'muted': True,
+                        'status': 'muted',
+                        'offline_reason': '',
+                    })
+                else:
+                    clean_inst.append(i)
+            active_inst = [i for i in clean_inst if not i.get('muted')]
             zha_det = bool(z.get('zha_detected')) and not _is_hub_item_muted(unmon_set, 'zha', extra_keys=('zigbee',))
             z['instances'] = clean_inst
             z['count'] = len(clean_inst)
             z['zha_detected'] = zha_det
             z['detected'] = bool(clean_inst or zha_det)
-            if clean_inst:
-                running = [i for i in clean_inst if i.get('running') or i.get('state') == 'started']
-                z['status'] = 'online' if len(running) == len(clean_inst) else ('degraded' if running else 'offline')
+            if active_inst:
+                running = [i for i in active_inst if i.get('running') or i.get('state') == 'started']
+                z['status'] = 'online' if len(running) == len(active_inst) else ('degraded' if running else 'offline')
             elif zha_det:
                 z['status'] = 'online'
+            elif clean_inst:
+                z['status'] = 'muted'
+                z['offline_reason'] = ''
             else:
                 z['status'] = 'not_configured'
                 z['type'] = 'None'
@@ -300,21 +322,37 @@ def prune_muted_telemetry(tech_dict, knx_dict, unmon_list):
     if 'matter' in tech_dict and isinstance(tech_dict['matter'], dict):
         if _is_hub_item_muted(unmon_set, 'matter'):
             tech_dict['matter'] = {
-                'detected': False, 'state': 'not_installed',
-                'status': 'not_configured', 'offline_reason': '',
+                'detected': True, 'muted': True, 'state': 'muted',
+                'status': 'muted', 'offline_reason': '',
+            }
+
+    if 'nodered' in tech_dict and isinstance(tech_dict['nodered'], dict):
+        nr = tech_dict['nodered']
+        nr_slug = str(nr.get('slug') or '').lower()
+        if _is_hub_item_muted(unmon_set, 'nodered', extra_keys=(nr_slug, f"addon_{nr_slug}" if nr_slug else '')):
+            tech_dict['nodered'] = {
+                'detected': True, 'muted': True, 'slug': nr.get('slug', ''),
+                'state': 'muted', 'status': 'muted', 'offline_reason': '',
             }
 
     if 'lutron' in tech_dict and isinstance(tech_dict['lutron'], dict):
+        had_lut = bool(tech_dict['lutron'].get('detected'))
         lut_clean = [
             e for e in (tech_dict['lutron'].get('entries') or [])
             if not _is_entry_ignored_obj(e) and not _is_hub_item_muted(unmon_set, e.get('domain'), e.get('entry_id'), ('lutron',))
         ]
         tech_dict['lutron']['entries'] = lut_clean
         if not lut_clean:
-            tech_dict['lutron']['detected'] = False
-            tech_dict['lutron']['status'] = 'not_configured'
+            if had_lut and _is_hub_item_muted(unmon_set, 'lutron'):
+                tech_dict['lutron']['detected'] = True
+                tech_dict['lutron']['muted'] = True
+                tech_dict['lutron']['status'] = 'muted'
+            else:
+                tech_dict['lutron']['detected'] = False
+                tech_dict['lutron']['status'] = 'not_configured'
             tech_dict['lutron']['offline_reason'] = ''
         else:
+            tech_dict['lutron']['muted'] = False
             all_ok = all(e.get('state') == 'loaded' or e.get('online') is True for e in lut_clean)
             any_ok = any(e.get('state') == 'loaded' or e.get('online') is True for e in lut_clean)
             tech_dict['lutron']['status'] = 'online' if all_ok else ('degraded' if any_ok else 'offline')
@@ -322,26 +360,50 @@ def prune_muted_telemetry(tech_dict, knx_dict, unmon_list):
                 tech_dict['lutron']['offline_reason'] = ''
 
     if 'coolmaster' in tech_dict and isinstance(tech_dict['coolmaster'], dict):
+        had_cm = bool(tech_dict['coolmaster'].get('detected'))
         cm_clean = [
             e for e in (tech_dict['coolmaster'].get('entries') or [])
             if not _is_entry_ignored_obj(e) and not _is_hub_item_muted(unmon_set, e.get('domain'), e.get('entry_id'), ('coolmaster',))
         ]
         tech_dict['coolmaster']['entries'] = cm_clean
         if not cm_clean:
-            tech_dict['coolmaster']['detected'] = False
-            tech_dict['coolmaster']['status'] = 'not_configured'
+            if had_cm and _is_hub_item_muted(unmon_set, 'coolmaster'):
+                tech_dict['coolmaster']['detected'] = True
+                tech_dict['coolmaster']['muted'] = True
+                tech_dict['coolmaster']['status'] = 'muted'
+            else:
+                tech_dict['coolmaster']['detected'] = False
+                tech_dict['coolmaster']['status'] = 'not_configured'
             tech_dict['coolmaster']['offline_reason'] = ''
 
     if 'core_integrations' in tech_dict and isinstance(tech_dict['core_integrations'], dict):
         clean_core = {}
         for cdom, cgrp in tech_dict['core_integrations'].items():
-            if not isinstance(cgrp, dict) or _is_hub_item_muted(unmon_set, cdom):
+            if not isinstance(cgrp, dict):
+                continue
+            if _is_hub_item_muted(unmon_set, cdom) or cgrp.get('muted'):
+                clean_core[cdom] = {
+                    'muted': True,
+                    'status': 'muted',
+                    'total': cgrp.get('total', 1),
+                    'online': 0,
+                    'offline': 0,
+                    'entries': [],
+                }
                 continue
             c_entries = [
                 e for e in (cgrp.get('entries') or [])
                 if not _is_entry_ignored_obj(e) and not _is_hub_item_muted(unmon_set, cdom, e.get('entry_id'))
             ]
             if not c_entries:
+                clean_core[cdom] = {
+                    'muted': True,
+                    'status': 'muted',
+                    'total': cgrp.get('total', 1),
+                    'online': 0,
+                    'offline': 0,
+                    'entries': [],
+                }
                 continue
             tot = len(c_entries)
             off_cnt = sum(1 for e in c_entries if e.get('online') is False or e.get('state') in ('setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'))
@@ -3906,7 +3968,20 @@ HTML_PAGE = """<!DOCTYPE html>
             display: flex;
             flex-wrap: wrap;
             gap: 4px;
-            max-width: 250px;
+            max-width: 280px;
+        }
+        .tech-collapse-toggle {
+            background: rgba(51, 65, 85, 0.45);
+            color: #93c5fd;
+            border: 1px dashed rgba(96, 165, 250, 0.4);
+            cursor: pointer;
+            font-size: 10px;
+            font-family: inherit;
+        }
+        .tech-collapse-toggle:hover {
+            background: rgba(59, 130, 246, 0.2);
+            color: #bfdbfe;
+            border-color: rgba(96, 165, 250, 0.7);
         }
         .tech-badge {
             display: inline-flex;
@@ -9181,9 +9256,38 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             'spotify': 'Spotify',
             'plex': 'Plex',
             'ollama': 'Ollama',
+            'nodered': 'Node-RED',
             'sensibo': 'Sensibo',
             'daikin': 'Daikin'
         };
+
+        const SECONDARY_CORE_PRIORITY = {
+            'esphome': 1, 'wiz': 2, 'smlight': 3, 'shelly': 4, 'sonos': 5,
+            'wled': 6, 'hue': 7, 'tplink_omada': 8, 'powertag_gateway': 9,
+            'tasmota': 10, 'localtuya': 11, 'tuya': 12, 'mqtt': 13,
+            'apple_tv': 14, 'samsungtv': 15, 'lg_webos': 16, 'webostv': 16,
+            'llmvision': 17, 'music_assistant': 18, 'dlna_dmr': 19
+        };
+
+        const expandedTechClients = new Set();
+        function toggleTechCollapse(clientId, event) {
+            if (event) event.stopPropagation();
+            if (!clientId) return;
+            const container = document.getElementById(`tech-badges-${clientId}`);
+            const nowExpanded = !expandedTechClients.has(clientId);
+            if (nowExpanded) expandedTechClients.add(clientId);
+            else expandedTechClients.delete(clientId);
+            if (container) {
+                const extra = container.querySelector('.tech-badge-extra');
+                const btn = container.querySelector('.tech-collapse-toggle');
+                if (extra) extra.style.display = nowExpanded ? 'contents' : 'none';
+                if (btn) {
+                    const extraCount = Number(btn.getAttribute('data-extra-count') || 0);
+                    btn.textContent = nowExpanded ? '▲ Show less' : `+${extraCount} more ▼`;
+                    btn.title = nowExpanded ? 'Collapse integration list' : `Show ${extraCount} more integration(s)`;
+                }
+            }
+        }
 
         function formatCoreDomainName(dom) {
             const key = String(dom || '').trim().toLowerCase();
@@ -9527,7 +9631,8 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                 if (c.technologies) {
                                     for (const [techKey, techVal] of Object.entries(c.technologies)) {
                                         if (techKey === 'core_integrations' || techKey === 'self_healing' || techKey === 'failed_core_entries') continue;
-                                        if (isMuted(techKey)) continue;
+                                        if (isMuted(techKey) || (techVal && (techVal.muted || techVal.status === 'muted'))) continue;
+                                        if (techKey === 'nodered' && techVal && techVal.slug && isMuted('addon_' + String(techVal.slug).toLowerCase())) continue;
                                         if (techVal && techVal.detected) {
                                             if (techKey === 'lutron') {
                                                 const validL = (techVal.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
@@ -9541,7 +9646,7 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                                 }
                                             }
                                             if (techVal.status === 'error' || techVal.status === 'offline' || techVal.status === 'degraded' || techVal.healthy === false || techVal.state === 'failed') {
-                                                const prettyName = techKey === 'coolmaster' ? 'CoolMaster HVAC' : techKey.toUpperCase();
+                                                const prettyName = techKey === 'coolmaster' ? 'CoolMaster HVAC' : (techKey === 'nodered' ? 'Node-RED' : techKey.toUpperCase());
                                                 integrationIssues.push(`${prettyName} failure`);
                                             }
                                         }
@@ -9549,7 +9654,7 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                     const coreMap = c.technologies.core_integrations;
                                     if (coreMap && typeof coreMap === 'object') {
                                         for (const [cDom, cGrp] of Object.entries(coreMap)) {
-                                            if (!cGrp || isMuted(cDom) || isMuted('core_' + cDom) || isMuted('failed_core_entries')) continue;
+                                            if (!cGrp || cGrp.muted || cGrp.status === 'muted' || isMuted(cDom) || isMuted('core_' + cDom) || isMuted('failed_core_entries')) continue;
                                             const validCore = (cGrp.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
                                             if (validCore.length === 0) continue;
                                             const offCore = validCore.filter(e => e.online === false || ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'].includes(e.state));
@@ -9671,23 +9776,24 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                     `;
                                 }
 
-                                // Count configured unmuted subsystems
+                                // Count configured unmuted healthy subsystems
                                 const subs = [];
-                                if ((c.knx_ip || (c.knx_status && c.knx_status.configured)) && !isMuted('knx')) subs.push('KNX');
+                                if ((c.knx_ip || (c.knx_status && c.knx_status.configured)) && !isMuted('knx') && !(c.technologies && c.technologies.knx && c.technologies.knx.muted)) subs.push('KNX');
                                 if (c.technologies) {
                                     for (const [k, v] of Object.entries(c.technologies)) {
                                         if (k === 'self_healing' || k === 'failed_core_entries') continue;
                                         if (k === 'core_integrations' && v && typeof v === 'object') {
                                             for (const [cDom, cGrp] of Object.entries(v)) {
-                                                if (!cGrp || isMuted(cDom) || isMuted('core_' + cDom) || isMuted('failed_core_entries')) continue;
+                                                if (!cGrp || cGrp.muted || cGrp.status === 'muted' || isMuted(cDom) || isMuted('core_' + cDom) || isMuted('failed_core_entries')) continue;
                                                 const validCore = (cGrp.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
                                                 if (validCore.length > 0) subs.push(formatCoreDomainName(cDom));
                                             }
                                             continue;
                                         }
-                                        if (isMuted(k)) continue;
+                                        if (isMuted(k) || (v && (v.muted || v.status === 'muted'))) continue;
+                                        if (k === 'nodered' && v && v.slug && isMuted('addon_' + String(v.slug).toLowerCase())) continue;
                                         if (v && (v.detected || v.status === 'online' || (v.entries && v.entries.length > 0))) {
-                                            subs.push(k.toUpperCase());
+                                            subs.push(k === 'nodered' ? 'Node-RED' : k.toUpperCase());
                                         }
                                     }
                                 }
@@ -9720,180 +9826,246 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                         <!-- Column 4: Technologies & Subsystems -->
                         <td style="font-size: 12px;">
                             <div style="color: #94a3b8; font-family: monospace; font-size: 11px; margin-bottom: 4px;">IP: ${escapeHtml(net.local_ipv4 || '—')}</div>
-                            <div class="tech-badge-container">
+                            <div class="tech-badge-container" id="tech-badges-${c.client_id}">
                                 ${(() => {
                                     const tech = c.technologies || {};
                                     const knx = tech.knx || c.knx_status || {};
                                     const zigbee = tech.zigbee || {};
                                     const lutron = tech.lutron || {};
+                                    const coolmaster = tech.coolmaster || {};
                                     const matter = tech.matter || {};
+                                    const nodered = tech.nodered || {};
                                     const badges = [];
+                                    const secondaryBadges = [];
+                                    const extraMutedBadges = [];
+                                    const mutedBadgeStyle = 'background: rgba(100, 116, 139, 0.15); color: #94a3b8; border: 1px solid rgba(100, 116, 139, 0.3); cursor: pointer;';
+                                    const mkMuted = (key, label, title) => `<span class="tech-badge" style="${mutedBadgeStyle}" onclick="openIntegrationDiagnostics('${c.client_id}', '${key}', event)" title="${escapeHtml(title)} • Click for details"><span class="tech-dot" style="background:#64748b;"></span>${escapeHtml(label)} (Muted)</span>`;
 
-                                    // 1. KNX (Strict reality check + edge-mute invisibility: omit completely when muted)
-                                    const hasKnx = !isMuted('knx') && Boolean(knx.configured && knx.reason !== 'no_knx_integration' && ((knx.gateway_ip && knx.gateway_ip !== '192.168.1.100' && knx.gateway_ip !== '192.168.1.111' && knx.gateway_ip !== '—' && knx.gateway_ip !== 'none' && (knx.connection_type !== 'addon_options' || knx.reachable)) || (c.knx_ip && c.knx_ip !== '192.168.1.100' && c.knx_ip !== '192.168.1.111' && c.knx_ip !== '—' && c.knx_ip !== 'none' && c.knx_ip !== '')));
-                                    if (hasKnx) {
-                                        const ep = knx.gateway_ip ? `${knx.gateway_ip}:${knx.gateway_port || 3671}` : (c.knx_ip ? `${c.knx_ip}:${c.knx_port || 3671}` : 'Bus');
-                                        const isKnxOnline = Boolean(knx.reachable || knx.state === 'connected' || knx.status === 'online');
-                                        const knxHealing = shSubsystems['knx'];
-                                        if (knxHealing && knxHealing.status === 'healing' && (knxHealing.attempts || 0) <= 5) {
-                                            badges.push(`<span class="tech-badge tech-status-healing" onclick="openIntegrationDiagnostics('${c.client_id}', 'knx', event)" style="cursor: pointer;" title="Autonomous Self-Healing in Progress (Attempt ${knxHealing.attempts}/5: ${escapeHtml(knxHealing.last_action || 'Remediating')}) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#facc15; box-shadow: 0 0 6px #facc15;"></span>KNX Healing (${knxHealing.attempts}/5)</span>`);
-                                        } else if (isKnxOnline) {
-                                            const latStr = knx.latency_ms ? ` (${knx.latency_ms}ms)` : '';
-                                            badges.push(`<span class="tech-badge tech-knx tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'knx', event)" style="cursor: pointer;" title="KNXnet/IP Online • Endpoint: ${escapeHtml(ep)}${latStr} • Click for full diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>KNX ${escapeHtml(ep)}${escapeHtml(latStr)}</span>`);
-                                        } else {
-                                            const errReason = knx.error ? (knx.error === 'timeout' ? 'Gateway Unreachable (Timeout)' : knx.error) : (knx.offline_reason || 'Gateway Unreachable');
-                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'knx', event)" style="cursor: pointer;" title="KNXnet/IP Offline • Reason: ${escapeHtml(errReason)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>KNX Offline (${escapeHtml(errReason)})</span>`);
-                                        }
-                                    }
-
-                                    // 2. Remote ETS Interface Badge (Only show if client actually has unmuted genuine KNX and an allocated port)
-                                    if (c.ets_port && hasKnx) {
-                                        const etsTargetDesc = c.ets_target_type === 'onboard' ? 'Onboard NCN5120' : (c.ets_target_ip ? `LAN: ${c.ets_target_ip}` : 'Remote KNX');
-                                        badges.push(`<span class="tech-badge tech-ets" style="background: rgba(168, 85, 247, 0.15); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.35); cursor: pointer;" onclick="copyEtsRemoteUrl('${c.domain}', ${c.ets_port}, event)" title="Remote ETS Interface (${escapeHtml(etsTargetDesc)}) - Click to copy URL & Port"><span class="tech-dot" style="background:#c084fc;"></span>🔌 ETS :${c.ets_port}</span>`);
-                                    }
-
-                                    // 3. Zigbee (Detects Zigbee2MQTT instances and ZHA with online/offline state; muted instances hidden)
-                                    if (!isMuted('zigbee') && (zigbee.detected || (zigbee.instances && zigbee.instances.length > 0) || zigbee.zha_detected)) {
-                                        const insts = (zigbee.instances || []).filter(i => !i.muted && !isMuted(i.key) && !(i.slug && isMuted('z2m_' + String(i.slug).toLowerCase())));
-                                        const runningInsts = insts.filter(i => i.running || i.state === 'started');
-                                        const failedInsts = insts.filter(i => !i.running && i.state !== 'started');
-                                        const isZha = Boolean(zigbee.zha_detected) && !isMuted('zha');
-
-                                        if (insts.length > 0) {
+                                    // 1. Zigbee (Primary Tier: Zigbee2MQTT & ZHA + muted instance chips)
+                                    const rawInsts = zigbee.instances || [];
+                                    const mutedInsts = rawInsts.filter(i => i.muted || isMuted(i.key) || (i.slug && isMuted('z2m_' + String(i.slug).toLowerCase())));
+                                    const activeInsts = rawInsts.filter(i => !i.muted && !isMuted(i.key) && !(i.slug && isMuted('z2m_' + String(i.slug).toLowerCase())));
+                                    const isZhaActive = Boolean(zigbee.zha_detected) && !isMuted('zha');
+                                    if (isMuted('zigbee') || zigbee.muted || zigbee.status === 'muted') {
+                                        badges.push(mkMuted('zigbee', 'Zigbee', 'Zigbee Monitoring Muted at Gateway'));
+                                    } else if (activeInsts.length > 0 || isZhaActive) {
+                                        if (activeInsts.length > 0) {
+                                            const runningInsts = activeInsts.filter(i => i.running || i.state === 'started');
+                                            const failedInsts = activeInsts.filter(i => !i.running && i.state !== 'started');
                                             if (failedInsts.length === 0) {
-                                                const zLbl = insts.length > 1 ? `Zigbee (${insts.length}x Z2M Online)` : 'Zigbee (Z2M Online)';
-                                                badges.push(`<span class="tech-badge tech-zigbee tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'zigbee', event)" style="cursor: pointer;" title="Zigbee2MQTT Online (${insts.map(i => i.name).join(', ')}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>${escapeHtml(zLbl)}</span>`);
+                                                const zLbl = activeInsts.length > 1 ? `Zigbee (${activeInsts.length}x Z2M Online)` : 'Zigbee (Z2M Online)';
+                                                badges.push(`<span class="tech-badge tech-zigbee tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'zigbee', event)" style="cursor: pointer;" title="Zigbee2MQTT Online (${activeInsts.map(i => i.name).join(', ')}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>${escapeHtml(zLbl)}</span>`);
                                             } else if (runningInsts.length > 0) {
                                                 const errSummary = failedInsts.map(i => `${i.name}: ${i.state}`).join(', ');
-                                                badges.push(`<span class="tech-badge tech-status-degraded" onclick="openIntegrationDiagnostics('${c.client_id}', 'zigbee', event)" style="cursor: pointer;" title="Zigbee Degraded • ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot" style="background:#f59e0b; box-shadow: 0 0 6px #f59e0b;"></span>Zigbee (${runningInsts.length}/${insts.length} Online)</span>`);
+                                                badges.push(`<span class="tech-badge tech-status-degraded" onclick="openIntegrationDiagnostics('${c.client_id}', 'zigbee', event)" style="cursor: pointer;" title="Zigbee Degraded • ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot" style="background:#f59e0b; box-shadow: 0 0 6px #f59e0b;"></span>Zigbee (${runningInsts.length}/${activeInsts.length} Online)</span>`);
                                             } else {
                                                 const errSummary = failedInsts.map(i => `${i.name} (${i.state})`).join(', ');
                                                 badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'zigbee', event)" style="cursor: pointer;" title="Zigbee2MQTT Offline • Reason: ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Zigbee Offline (${escapeHtml(failedInsts[0].state || 'stopped')})</span>`);
                                             }
-                                        } else if (isZha) {
+                                        } else if (isZhaActive) {
                                             badges.push(`<span class="tech-badge tech-zigbee tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'zigbee', event)" style="cursor: pointer;" title="Zigbee Home Automation (ZHA) Online • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>Zigbee (ZHA Online)</span>`);
                                         }
+                                        for (const mi of mutedInsts) {
+                                            extraMutedBadges.push(mkMuted('zigbee', mi.name || 'Zigbee2MQTT', `${mi.name || 'Zigbee2MQTT'} Monitoring Muted`));
+                                        }
+                                    } else if (zigbee.detected || rawInsts.length > 0) {
+                                        badges.push(mkMuted('zigbee', 'Zigbee', 'Zigbee Monitoring Muted at Gateway'));
                                     }
 
-                                    // 4. Lutron (Grouped & status aware: online / degraded / offline; muted omitted)
+                                    // 2. Lutron (Primary Tier)
                                     const lEntries = (lutron.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id) && !isMuted(e.domain));
-                                    if (!isMuted('lutron') && lutron.detected && lEntries.length > 0) {
+                                    if (isMuted('lutron') || lutron.muted || lutron.status === 'muted') {
+                                        badges.push(mkMuted('lutron', 'Lutron', 'Lutron Monitoring Muted at Gateway'));
+                                    } else if (lutron.detected && lEntries.length > 0) {
                                         const runningL = lEntries.filter(e => e.state === 'loaded' || e.online === true);
                                         const failedL = lEntries.filter(e => e.state !== 'loaded' && e.online === false);
                                         const isLutronOffline = Boolean(lutron.status === 'offline' || lutron.offline_reason || (lEntries.length > 0 && runningL.length === 0));
-                                        const lTitle = lEntries.length > 0 ? lEntries.map(e => e.title || e.domain).join(', ') : 'Lutron Repeater';
+                                        const lTitle = lEntries.map(e => e.title || e.domain).join(', ');
                                         const lutHealing = shSubsystems['lutron'];
-
                                         if (lutHealing && lutHealing.status === 'healing' && (lutHealing.attempts || 0) < 5) {
-                                            badges.push(`<span class="tech-badge tech-status-healing" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Autonomous Self-Healing in Progress (Attempt ${lutHealing.attempts}/5: ${escapeHtml(lutHealing.last_action || 'Remediating')}) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#facc15; box-shadow: 0 0 6px #facc15;"></span>Lutron Healing (${lutHealing.attempts}/5)</span>`);
+                                            badges.push(`<span class="tech-badge tech-status-healing" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Autonomous Self-Healing in Progress (Attempt ${lutHealing.attempts}/5) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#facc15; box-shadow: 0 0 6px #facc15;"></span>Lutron Healing (${lutHealing.attempts}/5)</span>`);
                                         } else if (lutHealing && (lutHealing.status === 'exhausted' || (lutHealing.attempts || 0) >= 5)) {
-                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Autonomous Self-Healing Halted (5/5 Attempts Failed) • Notified • Resets on restart • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Lutron (5/5 Healing Failed)</span>`);
+                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Autonomous Self-Healing Halted (5/5 Attempts Failed) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Lutron (5/5 Healing Failed)</span>`);
                                         } else if (lEntries.length > 1) {
-                                            if (failedL.length === 0) {
-                                                badges.push(`<span class="tech-badge tech-lutron tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Online (${escapeHtml(lTitle)}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>Lutron (${lEntries.length}x Online)</span>`);
-                                            } else if (runningL.length > 0) {
-                                                const errSummary = failedL.map(e => `${e.title || 'Bridge'}: ${e.state || 'offline'}`).join(', ');
-                                                badges.push(`<span class="tech-badge tech-status-degraded" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Degraded • ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot" style="background:#f59e0b; box-shadow: 0 0 6px #f59e0b;"></span>Lutron (${runningL.length}/${lEntries.length} Online)</span>`);
-                                            } else {
-                                                badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Offline • Reason: ${escapeHtml(lutron.offline_reason || 'Bridges unreachable')} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Lutron (${lEntries.length}x Offline)</span>`);
-                                            }
+                                            if (failedL.length === 0) badges.push(`<span class="tech-badge tech-lutron tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Online (${escapeHtml(lTitle)})"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>Lutron (${lEntries.length}x Online)</span>`);
+                                            else if (runningL.length > 0) badges.push(`<span class="tech-badge tech-status-degraded" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Degraded"><span class="tech-dot" style="background:#f59e0b; box-shadow: 0 0 6px #f59e0b;"></span>Lutron (${runningL.length}/${lEntries.length} Online)</span>`);
+                                            else badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Offline (${escapeHtml(lutron.offline_reason || 'Bridges unreachable')})"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Lutron (${lEntries.length}x Offline)</span>`);
                                         } else if (isLutronOffline) {
-                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Offline • Reason: ${escapeHtml(lutron.offline_reason || 'Repeater unreachable')} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Lutron Offline</span>`);
+                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Offline (${escapeHtml(lutron.offline_reason || 'Repeater unreachable')})"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Lutron Offline</span>`);
                                         } else {
-                                            badges.push(`<span class="tech-badge tech-lutron tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Online (${escapeHtml(lTitle)}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>Lutron (${escapeHtml(lutron.type || 'Caséta')})</span>`);
+                                            badges.push(`<span class="tech-badge tech-lutron tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'lutron', event)" style="cursor: pointer;" title="Lutron Online (${escapeHtml(lTitle)})"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>Lutron (${escapeHtml(lutron.type || 'Caséta')})</span>`);
                                         }
                                     }
 
-                                    // 5. Matter (muted omitted completely)
-                                    if (!isMuted('matter') && matter.detected) {
-                                        const isMatterOnline = Boolean(matter.state === 'started' || matter.state === 'running' || matter.status === 'online');
-                                        if (isMatterOnline) {
-                                            badges.push(`<span class="tech-badge tech-matter tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'matter', event)" style="cursor: pointer;" title="Matter Server Online • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>Matter Online</span>`);
-                                        } else {
-                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'matter', event)" style="cursor: pointer;" title="Matter Server Offline • Reason: ${escapeHtml(matter.state || 'stopped')} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Matter Offline (${escapeHtml(matter.state || 'stopped')})</span>`);
-                                        }
-                                    }
-
-                                    // 6. CoolMaster (CoolMasterNet / CoolAutomation VRV/VRF HVAC; muted omitted)
-                                    const coolmaster = tech.coolmaster || {};
+                                    // 3. CoolMaster HVAC (Primary Tier)
                                     const cmEntries = (coolmaster.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id) && !isMuted(e.domain));
-                                    if (!isMuted('coolmaster') && coolmaster.detected && cmEntries.length > 0) {
+                                    if (isMuted('coolmaster') || coolmaster.muted || coolmaster.status === 'muted') {
+                                        badges.push(mkMuted('coolmaster', 'CoolMaster', 'CoolMaster Monitoring Muted at Gateway'));
+                                    } else if (coolmaster.detected && cmEntries.length > 0) {
                                         const runningCm = cmEntries.filter(e => e.state === 'loaded' || e.online === true);
                                         const failedCm = cmEntries.filter(e => e.state === 'setup_error' || e.state === 'setup_retry' || e.state === 'not_loaded' || e.online === false);
                                         const isCmOffline = Boolean(coolmaster.status === 'offline' || coolmaster.status === 'setup_retry' || coolmaster.status === 'setup_error' || coolmaster.offline_reason || failedCm.length > 0);
-                                        const cmTitle = cmEntries.length > 0 ? cmEntries.map(e => e.title || `${e.host || ''}:${e.port || 10102}`).join(', ') : 'CoolMaster Gateway';
+                                        const cmTitle = cmEntries.map(e => e.title || `${e.host || ''}:${e.port || 10102}`).join(', ');
                                         const cmHealing = shSubsystems['coolmaster'];
                                         const effectiveReason = coolmaster.offline_reason || (failedCm.length > 0 ? (failedCm[0].reason || `Integration in '${failedCm[0].state}' state`) : 'HVAC Gateway / Line Faulty');
                                         if (cmHealing && cmHealing.status === 'healing' && (cmHealing.attempts || 0) < 5) {
-                                            badges.push(`<span class="tech-badge tech-status-healing" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="Autonomous Self-Healing in Progress (Attempt ${cmHealing.attempts}/5: ${escapeHtml(cmHealing.last_action || 'Remediating')}) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#facc15; box-shadow: 0 0 6px #facc15;"></span>CoolMaster Healing (${cmHealing.attempts}/5)</span>`);
+                                            badges.push(`<span class="tech-badge tech-status-healing" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="Autonomous Self-Healing in Progress (Attempt ${cmHealing.attempts}/5)"><span class="tech-dot tech-dot-pulsing" style="background:#facc15; box-shadow: 0 0 6px #facc15;"></span>CoolMaster Healing (${cmHealing.attempts}/5)</span>`);
                                         } else if (cmHealing && (cmHealing.status === 'exhausted' || (cmHealing.attempts || 0) >= 5)) {
-                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="Autonomous Self-Healing Halted (5/5 Attempts Failed) • Notified • Resets on restart • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>CoolMaster (5/5 Healing Failed)</span>`);
+                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="Autonomous Self-Healing Halted (5/5 Attempts Failed)"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>CoolMaster (5/5 Healing Failed)</span>`);
                                         } else if (cmEntries.length > 1) {
-                                            if (failedCm.length === 0) {
-                                                badges.push(`<span class="tech-badge tech-coolmaster tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMasterNet Online (${escapeHtml(cmTitle)}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>CoolMaster (${cmEntries.length}x HVAC Online)</span>`);
-                                            } else if (runningCm.length > 0) {
-                                                badges.push(`<span class="tech-badge tech-status-degraded" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMaster Degraded • ${escapeHtml(effectiveReason)} • Click for diagnostics"><span class="tech-dot" style="background:#f59e0b; box-shadow: 0 0 6px #f59e0b;"></span>CoolMaster (${runningCm.length}/${cmEntries.length} Online)</span>`);
-                                            } else {
-                                                badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMaster Offline / Faulty • Reason: ${escapeHtml(effectiveReason)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>CoolMaster (${cmEntries.length}x Offline)</span>`);
-                                            }
+                                            if (failedCm.length === 0) badges.push(`<span class="tech-badge tech-coolmaster tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMasterNet Online (${escapeHtml(cmTitle)})"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>CoolMaster (${cmEntries.length}x HVAC Online)</span>`);
+                                            else if (runningCm.length > 0) badges.push(`<span class="tech-badge tech-status-degraded" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMaster Degraded (${escapeHtml(effectiveReason)})"><span class="tech-dot" style="background:#f59e0b; box-shadow: 0 0 6px #f59e0b;"></span>CoolMaster (${runningCm.length}/${cmEntries.length} Online)</span>`);
+                                            else badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMaster Offline (${escapeHtml(effectiveReason)})"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>CoolMaster (${cmEntries.length}x Offline)</span>`);
                                         } else if (isCmOffline) {
-                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMaster Offline / Faulty • Reason: ${escapeHtml(effectiveReason)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>CoolMaster Offline</span>`);
+                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMaster Offline (${escapeHtml(effectiveReason)})"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>CoolMaster Offline</span>`);
                                         } else {
-                                            badges.push(`<span class="tech-badge tech-coolmaster tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMasterNet Online (${escapeHtml(cmTitle)}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>CoolMaster (HVAC Online)</span>`);
+                                            badges.push(`<span class="tech-badge tech-coolmaster tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'coolmaster', event)" style="cursor: pointer;" title="CoolMasterNet Online (${escapeHtml(cmTitle)})"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>CoolMaster (HVAC Online)</span>`);
                                         }
                                     }
 
-                                    // 7. Generic Core Integrations (Grouped by Domain: Online / Degraded / Offline; muted invisible)
-                                    const dedicatedDomains = new Set(['knx', 'lutron', 'lutron_caseta', 'lutron_homeworks', 'matter', 'coolmaster', 'coolmasternet', 'coolautomation', 'zha', 'zigbee']);
-                                    if (tech.core_integrations && typeof tech.core_integrations === 'object' && !isMuted('failed_core_entries')) {
-                                        const coreCards = [];
+                                    // 4. KNX (Primary Tier)
+                                    const hasRealKnx = Boolean(knx.configured && knx.reason !== 'no_knx_integration' && ((knx.gateway_ip && knx.gateway_ip !== '192.168.1.100' && knx.gateway_ip !== '192.168.1.111' && knx.gateway_ip !== '—' && knx.gateway_ip !== 'none' && (knx.connection_type !== 'addon_options' || knx.reachable)) || (c.knx_ip && c.knx_ip !== '192.168.1.100' && c.knx_ip !== '192.168.1.111' && c.knx_ip !== '—' && c.knx_ip !== 'none' && c.knx_ip !== '')));
+                                    if (isMuted('knx') || knx.muted || knx.status === 'muted') {
+                                        badges.push(mkMuted('knx', 'KNX', 'KNXnet/IP Monitoring Muted at Gateway'));
+                                    } else if (hasRealKnx) {
+                                        const ep = knx.gateway_ip ? `${knx.gateway_ip}:${knx.gateway_port || 3671}` : (c.knx_ip ? `${c.knx_ip}:${c.knx_port || 3671}` : 'Bus');
+                                        const isKnxOnline = Boolean(knx.reachable || knx.state === 'connected' || knx.status === 'online');
+                                        const knxHealing = shSubsystems['knx'];
+                                        if (knxHealing && knxHealing.status === 'healing' && (knxHealing.attempts || 0) <= 5) {
+                                            badges.push(`<span class="tech-badge tech-status-healing" onclick="openIntegrationDiagnostics('${c.client_id}', 'knx', event)" style="cursor: pointer;" title="Autonomous Self-Healing in Progress (Attempt ${knxHealing.attempts}/5)"><span class="tech-dot tech-dot-pulsing" style="background:#facc15; box-shadow: 0 0 6px #facc15;"></span>KNX Healing (${knxHealing.attempts}/5)</span>`);
+                                        } else if (isKnxOnline) {
+                                            const latStr = knx.latency_ms ? ` (${knx.latency_ms}ms)` : '';
+                                            badges.push(`<span class="tech-badge tech-knx tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'knx', event)" style="cursor: pointer;" title="KNXnet/IP Online • Endpoint: ${escapeHtml(ep)}${latStr}"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>KNX ${escapeHtml(ep)}${escapeHtml(latStr)}</span>`);
+                                        } else {
+                                            const errReason = knx.error ? (knx.error === 'timeout' ? 'Gateway Unreachable (Timeout)' : knx.error) : (knx.offline_reason || 'Gateway Unreachable');
+                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'knx', event)" style="cursor: pointer;" title="KNXnet/IP Offline • Reason: ${escapeHtml(errReason)}"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>KNX Offline (${escapeHtml(errReason)})</span>`);
+                                        }
+                                    }
+
+                                    // 5. Broadlink (Primary Tier when present in core_integrations or unmonitored)
+                                    const coreMapTech = tech.core_integrations && typeof tech.core_integrations === 'object' ? tech.core_integrations : {};
+                                    const makeCoreBadge = (cDomain, cGrp) => {
+                                        const pretty = formatCoreDomainName(cDomain);
+                                        if (isMuted(cDomain) || isMuted('core_' + cDomain) || cGrp.muted || cGrp.status === 'muted') {
+                                            return { badge: mkMuted('core_' + cDomain, pretty, `${pretty} Monitoring Muted at Gateway`), isMutedFlag: true, rank: 3 };
+                                        }
+                                        const validC = (cGrp.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
+                                        if (validC.length === 0) {
+                                            return { badge: mkMuted('core_' + cDomain, pretty, `${pretty} Monitoring Muted at Gateway`), isMutedFlag: true, rank: 3 };
+                                        }
+                                        const total = validC.length;
+                                        const failedC = validC.filter(e => e.online === false || ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'].includes(e.state));
+                                        const onlineCnt = total - failedC.length;
+                                        const offlineCnt = failedC.length;
+                                        const rank = offlineCnt === 0 ? 2 : (onlineCnt > 0 ? 1 : 0);
+                                        if (offlineCnt === 0) {
+                                            const lbl = total > 1 ? `${pretty} (${total} Online)` : `${pretty} Online`;
+                                            return { badge: `<span class="tech-badge tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${cDomain}', event)" style="cursor: pointer;" title="${escapeHtml(pretty)} Online (${total} device${total > 1 ? 's' : ''}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>${escapeHtml(lbl)}</span>`, isMutedFlag: false, rank };
+                                        } else if (onlineCnt > 0) {
+                                            const errSummary = failedC.slice(0, 4).map(e => `${e.title || cDomain}${e.ip ? ' @ ' + e.ip : ''}`).join(', ');
+                                            return { badge: `<span class="tech-badge tech-status-degraded" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${cDomain}', event)" style="cursor: pointer;" title="${escapeHtml(pretty)} Degraded (${onlineCnt}/${total} Online) • Offline: ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot" style="background:#f59e0b; box-shadow: 0 0 6px #f59e0b;"></span>${escapeHtml(pretty)} (${onlineCnt}/${total} Online)</span>`, isMutedFlag: false, rank };
+                                        } else {
+                                            const lbl = total > 1 ? `${pretty} (${total}x Offline)` : `${pretty} Offline`;
+                                            const errSummary = failedC.slice(0, 4).map(e => `${e.title || cDomain}: ${e.reason || e.state || 'Offline'}`).join(' • ');
+                                            return { badge: `<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${cDomain}', event)" style="cursor: pointer;" title="${escapeHtml(pretty)} Offline • ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>${escapeHtml(lbl)}</span>`, isMutedFlag: false, rank };
+                                        }
+                                    };
+                                    if (coreMapTech['broadlink']) {
+                                        badges.push(makeCoreBadge('broadlink', coreMapTech['broadlink']).badge);
+                                    } else if (isMuted('broadlink') || isMuted('core_broadlink')) {
+                                        badges.push(mkMuted('core_broadlink', 'Broadlink', 'Broadlink Monitoring Muted at Gateway'));
+                                    }
+
+                                    // 6. Node-RED (Primary Tier)
+                                    const isNrMuted = isMuted('nodered') || nodered.muted || nodered.status === 'muted' || (nodered.slug && isMuted('addon_' + String(nodered.slug).toLowerCase()));
+                                    if (isNrMuted) {
+                                        badges.push(mkMuted('nodered', 'Node-RED', 'Node-RED Monitoring Muted at Gateway'));
+                                    } else if (nodered.detected) {
+                                        const isNrOnline = Boolean(nodered.state === 'started' || nodered.state === 'running' || nodered.state === 'loaded' || nodered.status === 'online');
+                                        if (isNrOnline) {
+                                            badges.push(`<span class="tech-badge tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'nodered', event)" style="cursor: pointer;" title="Node-RED Online (v${escapeHtml(nodered.version || '—')}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>Node-RED Online</span>`);
+                                        } else {
+                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'nodered', event)" style="cursor: pointer;" title="Node-RED Offline (${escapeHtml(nodered.offline_reason || nodered.state || 'stopped')}) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Node-RED Offline (${escapeHtml(nodered.state || 'stopped')})</span>`);
+                                        }
+                                    }
+
+                                    // Secondary Tier: ETS port, Matter, remaining core_integrations, and any muted extras
+                                    if (c.ets_port && hasRealKnx && !isMuted('knx') && !knx.muted) {
+                                        const etsTargetDesc = c.ets_target_type === 'onboard' ? 'Onboard NCN5120' : (c.ets_target_ip ? `LAN: ${c.ets_target_ip}` : 'Remote KNX');
+                                        secondaryBadges.push(`<span class="tech-badge tech-ets" style="background: rgba(168, 85, 247, 0.15); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.35); cursor: pointer;" onclick="copyEtsRemoteUrl('${c.domain}', ${c.ets_port}, event)" title="Remote ETS Interface (${escapeHtml(etsTargetDesc)}) - Click to copy URL & Port"><span class="tech-dot" style="background:#c084fc;"></span>🔌 ETS :${c.ets_port}</span>`);
+                                    }
+
+                                    if (isMuted('matter') || matter.muted || matter.status === 'muted') {
+                                        extraMutedBadges.push(mkMuted('matter', 'Matter', 'Matter Monitoring Muted at Gateway'));
+                                    } else if (matter.detected) {
+                                        const isMatterOnline = Boolean(matter.state === 'started' || matter.state === 'running' || matter.status === 'online');
+                                        if (isMatterOnline) secondaryBadges.push(`<span class="tech-badge tech-matter tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'matter', event)" style="cursor: pointer;" title="Matter Server Online • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>Matter Online</span>`);
+                                        else secondaryBadges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'matter', event)" style="cursor: pointer;" title="Matter Server Offline (${escapeHtml(matter.state || 'stopped')}) • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>Matter Offline (${escapeHtml(matter.state || 'stopped')})</span>`);
+                                    }
+
+                                    const dedicatedDomains = new Set(['knx', 'lutron', 'lutron_caseta', 'lutron_homeworks', 'matter', 'coolmaster', 'coolmasternet', 'coolautomation', 'zha', 'zigbee', 'nodered', 'broadlink']);
+                                    const seenCoreDomains = new Set(['knx', 'lutron', 'matter', 'coolmaster', 'zigbee', 'nodered', 'broadlink']);
+                                    if (tech.core_integrations && typeof tech.core_integrations === 'object') {
+                                        const activeCoreList = [];
                                         for (const [cDomain, cGrp] of Object.entries(tech.core_integrations)) {
                                             if (!cDomain || !cGrp || dedicatedDomains.has(cDomain)) continue;
-                                            if (isMuted(cDomain) || isMuted('core_' + cDomain)) continue;
-                                            const validC = (cGrp.entries || []).filter(e => !isEntryIgnored(e) && !isMuted('entry_' + e.entry_id));
-                                            if (validC.length === 0) continue;
-                                            const total = validC.length;
-                                            const failedC = validC.filter(e => e.online === false || ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'].includes(e.state));
-                                            const onlineCnt = total - failedC.length;
-                                            const offlineCnt = failedC.length;
-                                            const rank = offlineCnt === 0 ? 2 : (onlineCnt > 0 ? 1 : 0);
-                                            coreCards.push({ domain: cDomain, pretty: formatCoreDomainName(cDomain), total, onlineCnt, offlineCnt, validC, failedC, rank });
-                                        }
-                                        coreCards.sort((a, b) => (a.rank - b.rank) || a.pretty.localeCompare(b.pretty));
-                                        for (const cc of coreCards) {
-                                            if (cc.offlineCnt === 0) {
-                                                const lbl = cc.total > 1 ? `${cc.pretty} (${cc.total} Online)` : `${cc.pretty} Online`;
-                                                badges.push(`<span class="tech-badge tech-status-online" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${cc.domain}', event)" style="cursor: pointer;" title="${escapeHtml(cc.pretty)} Online (${cc.total} device${cc.total > 1 ? 's' : ''}) • Click for diagnostics"><span class="tech-dot" style="background:#10b981; box-shadow: 0 0 6px #10b981;"></span>${escapeHtml(lbl)}</span>`);
-                                            } else if (cc.onlineCnt > 0) {
-                                                const errSummary = cc.failedC.slice(0, 4).map(e => `${e.title || cc.domain}${e.ip ? ' @ ' + e.ip : ''}`).join(', ');
-                                                badges.push(`<span class="tech-badge tech-status-degraded" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${cc.domain}', event)" style="cursor: pointer;" title="${escapeHtml(cc.pretty)} Degraded (${cc.onlineCnt}/${cc.total} Online) • Offline: ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot" style="background:#f59e0b; box-shadow: 0 0 6px #f59e0b;"></span>${escapeHtml(cc.pretty)} (${cc.onlineCnt}/${cc.total} Online)</span>`);
+                                            seenCoreDomains.add(cDomain);
+                                            const built = makeCoreBadge(cDomain, cGrp);
+                                            if (built.isMutedFlag) {
+                                                extraMutedBadges.push(built.badge);
                                             } else {
-                                                const lbl = cc.total > 1 ? `${cc.pretty} (${cc.total}x Offline)` : `${cc.pretty} Offline`;
-                                                const errSummary = cc.failedC.slice(0, 4).map(e => `${e.title || cc.domain}: ${e.reason || e.state || 'Offline'}`).join(' • ');
-                                                badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${cc.domain}', event)" style="cursor: pointer;" title="${escapeHtml(cc.pretty)} Offline • ${escapeHtml(errSummary)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>${escapeHtml(lbl)}</span>`);
+                                                const prio = SECONDARY_CORE_PRIORITY[cDomain] || 999;
+                                                activeCoreList.push({ domain: cDomain, pretty: formatCoreDomainName(cDomain), rank: built.rank, prio, badge: built.badge });
                                             }
                                         }
-                                    } else if (tech.failed_core_entries && tech.failed_core_entries.length > 0 && !isMuted('failed_core_entries')) {
+                                        activeCoreList.sort((a, b) => (a.prio - b.prio) || (a.rank - b.rank) || a.pretty.localeCompare(b.pretty));
+                                        for (const item of activeCoreList) secondaryBadges.push(item.badge);
+                                    } else if (tech.failed_core_entries && tech.failed_core_entries.length > 0) {
                                         const grouped = {};
                                         for (const fentry of tech.failed_core_entries) {
                                             if (!fentry || !fentry.domain || dedicatedDomains.has(fentry.domain) || isEntryIgnored(fentry)) continue;
-                                            if (isMuted(fentry.domain) || isMuted('core_' + fentry.domain) || isMuted('entry_' + fentry.entry_id)) continue;
                                             if (!grouped[fentry.domain]) grouped[fentry.domain] = [];
                                             grouped[fentry.domain].push(fentry);
                                         }
                                         for (const [fDomain, fEntries] of Object.entries(grouped)) {
+                                            seenCoreDomains.add(fDomain);
                                             const pretty = formatCoreDomainName(fDomain);
                                             const count = fEntries.length;
-                                            const badgeLabel = count > 1 ? `${pretty} (${count}x Offline)` : `${pretty} Offline`;
-                                            const summary = fEntries.map(e => `${e.title || fDomain}: ${e.reason || e.state || 'Failed'}`).join(' • ');
-                                            badges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${fDomain}', event)" style="cursor: pointer;" title="${escapeHtml(pretty)} Offline (${count} endpoint${count > 1 ? 's' : ''}) • ${escapeHtml(summary)} • Click for diagnostics"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>${escapeHtml(badgeLabel)}</span>`);
+                                            if (isMuted(fDomain) || isMuted('core_' + fDomain) || isMuted('failed_core_entries')) {
+                                                extraMutedBadges.push(mkMuted('core_' + fDomain, pretty, `${pretty} Monitoring Muted at Gateway`));
+                                            } else {
+                                                const badgeLabel = count > 1 ? `${pretty} (${count}x Offline)` : `${pretty} Offline`;
+                                                const summary = fEntries.map(e => `${e.title || fDomain}: ${e.reason || e.state || 'Failed'}`).join(' • ');
+                                                secondaryBadges.push(`<span class="tech-badge tech-status-offline" onclick="openIntegrationDiagnostics('${c.client_id}', 'core_${fDomain}', event)" style="cursor: pointer;" title="${escapeHtml(pretty)} Offline • ${escapeHtml(summary)}"><span class="tech-dot tech-dot-pulsing" style="background:#ef4444; box-shadow: 0 0 6px #ef4444;"></span>${escapeHtml(badgeLabel)}</span>`);
+                                            }
                                         }
                                     }
 
-                                    if (badges.length === 0) {
-                                        badges.push(`<span class="tech-badge tech-default" title="Standard Gavasah Home Assistant Hub"><span class="tech-dot" style="background:#64748b;"></span>HA Core</span>`);
+                                    // Show any remaining muted core_* entries present in unmonitored_integrations (e.g., core_frigate, core_onvif) even on older payloads
+                                    for (const uk of unmonList) {
+                                        const sUk = String(uk || '').trim().toLowerCase();
+                                        if (sUk.startsWith('core_')) {
+                                            const dom = sUk.slice(5);
+                                            if (!seenCoreDomains.has(dom)) {
+                                                seenCoreDomains.add(dom);
+                                                extraMutedBadges.push(mkMuted('core_' + dom, formatCoreDomainName(dom), `${formatCoreDomainName(dom)} Monitoring Muted at Gateway`));
+                                            }
+                                        }
                                     }
-                                    return badges.join('');
+
+                                    const allBadges = badges.concat(secondaryBadges, extraMutedBadges);
+                                    if (allBadges.length === 0) {
+                                        return `<span class="tech-badge tech-default" title="Standard Gavasah Home Assistant Hub"><span class="tech-dot" style="background:#64748b;"></span>HA Core</span>`;
+                                    }
+                                    const maxVisible = 6;
+                                    if (allBadges.length <= maxVisible) {
+                                        return allBadges.join('');
+                                    }
+                                    const isExpanded = expandedTechClients.has(c.client_id);
+                                    const visibleHtml = allBadges.slice(0, maxVisible).join('');
+                                    const extraCount = allBadges.length - maxVisible;
+                                    const extraHtml = allBadges.slice(maxVisible).join('');
+                                    return `${visibleHtml}<span class="tech-badge-extra" style="display: ${isExpanded ? 'contents' : 'none'};">${extraHtml}</span><button type="button" class="tech-badge tech-collapse-toggle" data-extra-count="${extraCount}" onclick="toggleTechCollapse('${c.client_id}', event)" title="${isExpanded ? 'Collapse integration list' : `Show ${extraCount} more integration(s)`}">${isExpanded ? '▲ Show less' : `+${extraCount} more ▼`}</button>`;
                                 })()}
                             </div>
                         </td>
@@ -11915,6 +12087,26 @@ All active sessions for this integrator will be terminated immediately.` : '';
                 } else {
                     fixAction = 'Matter Server daemon is running and listening for IPv6 Thread/Matter commissioning.';
                 }
+            } else if (techKey === 'nodered') {
+                techName = 'Node-RED Automation Engine';
+                const nr = tech.nodered || {};
+                const nrMuted = (client.unmonitored_integrations || []).includes('nodered') || nr.muted || nr.status === 'muted' || (nr.slug && (client.unmonitored_integrations || []).includes('addon_' + String(nr.slug).toLowerCase()));
+                if (nrMuted) {
+                    isOnline = true;
+                    statusText = 'MUTED AT GATEWAY';
+                    endpoint = 'Node-RED (Muted)';
+                    fixAction = 'Monitoring is muted at the Gavasah Gateway add-on.';
+                } else {
+                    isOnline = Boolean(nr.state === 'started' || nr.state === 'running' || nr.state === 'loaded' || nr.status === 'online');
+                    statusText = isOnline ? 'ONLINE' : 'OFFLINE';
+                    endpoint = nr.slug ? `${nr.slug} (v${nr.version || '?'})` : 'Node-RED Add-on';
+                    if (!isOnline) {
+                        reason = nr.offline_reason || `Node-RED state: ${nr.state || 'stopped'}`;
+                        fixAction = 'Inspect Node-RED add-on logs inside Home Assistant Supervisor (check flow syntax / port 1880 conflicts) and start the add-on.';
+                    } else {
+                        fixAction = 'Node-RED automation container is running normally.';
+                    }
+                }
             } else if (techKey === 'coolmaster') {
                 techName = 'CoolMaster HVAC Subsystem';
                 const coolmaster = tech.coolmaster || {};
@@ -11931,10 +12123,15 @@ All active sessions for this integrator will be terminated immediately.` : '';
             } else if (techKey.startsWith('core_')) {
                 const coreDomain = techKey.slice(5);
                 techName = `${formatCoreDomainName(coreDomain)} Integration`;
-                const unmonCore = client.unmonitored_integrations || [];
-                const isEntryMuted = (eid) => eid && unmonCore.includes('entry_' + eid);
+                const unmonCore = (client.unmonitored_integrations || []).map(x => String(x).toLowerCase());
+                const isEntryMuted = (eid) => eid && unmonCore.includes('entry_' + String(eid).toLowerCase());
                 const coreGrp = tech.core_integrations && tech.core_integrations[coreDomain];
-                if (coreGrp && Array.isArray(coreGrp.entries)) {
+                if (unmonCore.includes(coreDomain.toLowerCase()) || unmonCore.includes('core_' + coreDomain.toLowerCase()) || (coreGrp && coreGrp.muted)) {
+                    isOnline = true;
+                    statusText = 'MUTED AT GATEWAY';
+                    endpoint = `${techName} (Muted)`;
+                    fixAction = `Monitoring for ${formatCoreDomainName(coreDomain)} is muted at the Gavasah Gateway add-on.`;
+                } else if (coreGrp && Array.isArray(coreGrp.entries)) {
                     const validEntries = coreGrp.entries.filter(e => !isEntryIgnored(e) && !isEntryMuted(e.entry_id));
                     const failedEntries = validEntries.filter(e => e.online === false || ['setup_error', 'setup_retry', 'migration_error', 'not_loaded', 'failed_unload'].includes(e.state));
                     const onlineCount = validEntries.length - failedEntries.length;
@@ -15535,11 +15732,16 @@ PersistentKeepalive = 25
             else:
                 knx_ip_val = None
                 knx_port_val = None
-                # Explicitly sanitize knx_dict and technologies dict to prevent any phantom values in JSON fields
-                knx_dict = {'configured': False, 'reachable': False, 'reason': 'no_knx_integration', 'gateway_ip': None, 'gateway_port': None}
-                if isinstance(tech_dict, dict) and 'knx' in tech_dict:
-                    tech_dict['knx'] = knx_dict
-                # If non-KNX client had an ets_port allocated, release it immediately!
+                if _is_hub_item_muted({str(x).strip().lower() for x in unmon_list}, 'knx') or knx_dict.get('muted'):
+                    knx_dict = {'configured': False, 'reachable': False, 'muted': True, 'reason': 'muted_at_edge', 'gateway_ip': None, 'gateway_port': None}
+                    if isinstance(tech_dict, dict):
+                        tech_dict['knx'] = {'configured': True, 'reachable': True, 'muted': True, 'status': 'muted', 'offline_reason': ''}
+                else:
+                    # Explicitly sanitize knx_dict and technologies dict to prevent any phantom values in JSON fields
+                    knx_dict = {'configured': False, 'reachable': False, 'reason': 'no_knx_integration', 'gateway_ip': None, 'gateway_port': None}
+                    if isinstance(tech_dict, dict) and 'knx' in tech_dict:
+                        tech_dict['knx'] = knx_dict
+                # If non-KNX or KNX-muted client had an ets_port allocated, release it immediately!
                 if client.get('ets_port'):
                     try:
                         release_ets_port(client_id)
