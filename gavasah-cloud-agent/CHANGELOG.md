@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.6] - 2026-12-06
+### Changed
+- Enabled **Auto Find IP via MAC** (`auto_find_ip_using_mac_add`) toggle by default for all IP devices (with explicit opt-out preserved per device).
+
+### Fixed
+- Prevented ARP MAC learning from adopting a MAC address already explicitly bound to another Home Assistant integration on the same IP.
+
 ## [1.5.5] - 2026-12-06
 ### Fixed
 - Avoid binding child client MAC addresses from `core.device_registry` to multi-device controllers/hubs (e.g., `tplink_omada`).

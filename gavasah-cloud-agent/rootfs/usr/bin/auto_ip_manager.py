@@ -628,6 +628,10 @@ def scan_network_and_devices(log_fn=None):
             subnets = _get_local_subnets()
             neigh, reachable_ips, udp_discovered = _sweep_subnets_and_probes(subnets, target_probes)
 
+            explicit_macs = {
+                c["mac"] for c in candidates if c["mac"] and c["mac_source"] != "learned_arp"
+            }
+
             # Build best live IP lookup by MAC using active reachability only (prevents stale ARP false positives)
             mac_to_live_ip = {}
             for ip_str, info in neigh.items():
@@ -657,8 +661,15 @@ def scan_network_and_devices(log_fn=None):
                 reg_arp_mac = reg_neigh.get("mac", "")
                 reg_alive = reg_ip in reachable_ips
 
-                # Learn MAC if registered IP is genuinely reachable right now on L2 LAN
-                if not mac and reg_alive and reg_arp_mac:
+                # Discard previously learned MAC if another integration explicitly owns that MAC
+                if mac_source == "learned_arp" and mac in explicit_macs:
+                    mac = ""
+                    mac_source = ""
+                    learned_macs.pop(eid, None)
+                    learned_changed = True
+
+                # Learn MAC if registered IP is genuinely reachable and MAC is not owned by another integration
+                if not mac and reg_alive and reg_arp_mac and reg_arp_mac not in explicit_macs:
                     mac = reg_arp_mac
                     mac_source = "learned_arp"
                     learned_macs[eid] = {"mac": mac, "ip": reg_ip, "updated_at": now_ts}
@@ -709,7 +720,7 @@ def scan_network_and_devices(log_fn=None):
                     "storage_section": c["storage_section"],
                     "status": status,
                     "ip_changed": ip_changed,
-                    "auto_ip_enabled": bool(enabled_map.get(eid, False)),
+                    "auto_ip_enabled": bool(enabled_map.get(eid, True)),
                     "reason": reason,
                 })
 
@@ -937,7 +948,7 @@ def get_auto_ip_status(log_fn=None):
     devs = []
     for d in _RUNTIME["devices"]:
         item = dict(d)
-        item["auto_ip_enabled"] = bool(enabled_map.get(item["entry_id"], False))
+        item["auto_ip_enabled"] = bool(enabled_map.get(item["entry_id"], True))
         devs.append(item)
     return {
         "devices": devs,

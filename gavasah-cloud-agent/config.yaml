@@ -1,5 +1,5 @@
 name: "Gavasah Cloud Agent"
-version: "1.5.5"
+version: "1.5.6"
 slug: "gavasah-cloud-agent"
 description: "AutoSSH Reverse Tunnel, Telemetry Heartbeat, Local Add-on Watchdog Panel, and Dealer Activation License Lock."
 url: "https://gavasah.com"
