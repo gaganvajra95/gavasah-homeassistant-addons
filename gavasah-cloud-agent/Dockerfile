@@ -24,6 +24,6 @@ RUN apk add --no-cache \
 COPY rootfs /
 
 # Set executable permissions
-RUN chmod +x /usr/bin/entrypoint.sh /usr/bin/heartbeat.py
+RUN chmod +x /usr/bin/entrypoint.sh /usr/bin/heartbeat.py /usr/bin/ingress_ui.py /usr/bin/auto_ip_manager.py
 
 ENTRYPOINT ["/usr/bin/entrypoint.sh"]

@@ -2,8 +2,10 @@
 """
 GAVASAH Cloud Agent - Home Assistant Sidebar Ingress UI & Local API (Port 8099)
 Provides:
-1. Per-addon / Per-Z2M instance local monitoring mute toggles synced with Dealer Hub.
-2. Hardware-bound Dealer Activation Lock screen when device is not activated.
+1. Tab 1 ("Auto Healing & Alerts"): Per-addon / Z2M / subsystem / media mute toggles.
+2. Tab 2 ("Auto IP Address"): Live IP vs HA-registered IP vs MAC table, online/offline status,
+   and per-device toggles linked to `auto_find_ip_using_mac_add`.
+3. Hardware-bound Dealer Activation Lock screen when device is not activated.
 """
 import json
 import threading
@@ -14,11 +16,13 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Gavasah Cloud Agent</title>
+<title>Gavasah Cloud Local Monitor</title>
 <style>
   :root {
     --bg: #070b14;
+    --sidebar: #0b1120;
     --card: #0f1626;
+    --card-2: #141d31;
     --border: rgba(148, 163, 184, 0.16);
     --text: #f1f5f9;
     --muted: #94a3b8;
@@ -32,10 +36,97 @@ HTML_PAGE = """<!DOCTYPE html>
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    padding: 20px;
     min-height: 100vh;
   }
-  .container { max-width: 980px; margin: 0 auto; }
+  .layout {
+    display: flex;
+    min-height: 100vh;
+  }
+  .sidebar {
+    width: 245px;
+    flex-shrink: 0;
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    padding: 20px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .side-brand {
+    padding: 4px 8px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .side-brand h2 {
+    font-size: 16px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .side-brand .sub {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 4px;
+    word-break: break-word;
+  }
+  .nav-tabs {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .nav-tab {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 11px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all .15s ease;
+  }
+  .nav-tab:hover {
+    background: rgba(148, 163, 184, 0.08);
+    color: var(--text);
+  }
+  .nav-tab.active {
+    background: rgba(34, 211, 238, 0.12);
+    color: var(--cyan);
+    border-color: rgba(34, 211, 238, 0.35);
+  }
+  .nav-badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.14);
+    color: var(--muted);
+    font-family: monospace;
+  }
+  .nav-tab.active .nav-badge {
+    background: rgba(34, 211, 238, 0.2);
+    color: var(--cyan);
+  }
+  .side-footer {
+    margin-top: auto;
+    padding: 10px 8px 0;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .main {
+    flex: 1;
+    min-width: 0;
+    padding: 20px 24px;
+  }
+  .container { max-width: 1140px; margin: 0 auto; }
+
   .header {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
     gap: 12px; padding: 18px 22px; background: var(--card);
@@ -44,8 +135,9 @@ HTML_PAGE = """<!DOCTYPE html>
   .brand h1 { font-size: 19px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
   .brand p { font-size: 12px; color: var(--muted); margin-top: 4px; }
   .pill {
-    display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px;
-    border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: 0.4px;
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.4px;
+    white-space: nowrap;
   }
   .pill-ok { background: rgba(16, 185, 129, 0.14); color: var(--green); border: 1px solid rgba(16, 185, 129, 0.35); }
   .pill-err { background: rgba(239, 68, 68, 0.14); color: var(--red); border: 1px solid rgba(239, 68, 68, 0.35); }
@@ -66,10 +158,17 @@ HTML_PAGE = """<!DOCTYPE html>
     text-align: left; color: #cbd5e1; margin-bottom: 18px; line-height: 1.6;
   }
   .btn {
-    background: var(--cyan); color: #04121d; border: none; padding: 10px 18px;
-    border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer;
+    background: var(--cyan); color: #04121d; border: none; padding: 8px 15px;
+    border-radius: 8px; font-weight: 700; font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px;
   }
   .btn:hover { opacity: 0.9; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-ghost {
+    background: rgba(148, 163, 184, 0.12);
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
 
   .section {
     background: var(--card); border: 1px solid var(--border);
@@ -103,25 +202,120 @@ HTML_PAGE = """<!DOCTYPE html>
   }
   input:checked + .slider { background: var(--green); }
   input:checked + .slider:before { transform: translateX(20px); }
+  input:disabled + .slider { opacity: 0.4; cursor: not-allowed; }
+
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .stat-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 15px;
+  }
+  .stat-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+  .stat-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    margin-bottom: 14px;
+  }
+  .search-input {
+    flex: 1; min-width: 220px; background: var(--card-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px;
+    font-size: 13px; outline: none;
+  }
+  .search-input:focus { border-color: var(--cyan); }
+  .filter-btn {
+    background: var(--card-2); color: var(--muted); border: 1px solid var(--border);
+    padding: 7px 11px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .filter-btn.active {
+    background: rgba(34, 211, 238, 0.14); color: var(--cyan); border-color: rgba(34, 211, 238, 0.35);
+  }
+
+  .ip-table-wrap { overflow-x: auto; }
+  table.ip-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.ip-table th {
+    text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px;
+    color: var(--muted); padding: 10px 10px; border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  table.ip-table td {
+    padding: 11px 10px; border-bottom: 1px solid var(--border); vertical-align: middle;
+  }
+  table.ip-table tr:last-child td { border-bottom: none; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .banner {
+    padding: 10px 14px; border-radius: 10px; font-size: 12px; margin-bottom: 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .banner-info { background: rgba(34, 211, 238, 0.1); border: 1px solid rgba(34, 211, 238, 0.3); color: #cffafe; }
+  .banner-warn { background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fde68a; }
+
   .toast {
     position: fixed; bottom: 18px; right: 18px; background: #1e293b; color: #f8fafc;
     border: 1px solid var(--cyan); padding: 10px 16px; border-radius: 10px;
     font-size: 13px; display: none; z-index: 99; box-shadow: 0 10px 25px rgba(0,0,0,0.4);
   }
+
+  @media (max-width: 780px) {
+    .layout { flex-direction: column; }
+    .sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--border); padding: 14px; }
+    .nav-tabs { flex-direction: row; flex-wrap: wrap; }
+    .nav-tab { width: auto; flex: 1; min-width: 160px; }
+    .side-footer { display: none; }
+    .main { padding: 14px; }
+  }
 </style>
 </head>
 <body>
-<div class="container" id="app">
+<div id="app">
   <div style="text-align:center; padding:60px; color:#94a3b8;">Loading Gavasah Cloud Monitor...</div>
 </div>
 <div class="toast" id="toast"></div>
 
 <script>
+let activeTab = sessionStorage.getItem('gavasah_tab') || 'healing';
+let ipSearch = '';
+let ipFilter = 'all';
+let scanInFlight = false;
+let latestStatusData = null;
+let latestAutoIpData = null;
+
+function setTab(tab) {
+  activeTab = tab;
+  sessionStorage.setItem('gavasah_tab', tab);
+  renderApp();
+  if (tab === 'autoip') loadAutoIp(false);
+}
+
+function setIpFilter(f) {
+  ipFilter = f;
+  renderMainPane();
+}
+
 function showToast(msg) {
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.style.display = 'block';
-  setTimeout(() => { t.style.display = 'none'; }, 2800);
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { t.style.display = 'none'; }, 3200);
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+function fmtAge(ts) {
+  if (!ts) return 'Never';
+  const sec = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (sec < 5) return 'Just now';
+  if (sec < 60) return `${sec}s ago`;
+  return `${Math.floor(sec / 60)}m ago`;
 }
 
 function statusPill(item) {
@@ -146,7 +340,7 @@ async function toggleMonitor(key, enabled) {
     const d = await r.json();
     if (d.ok) {
       showToast(`${key}: ${enabled ? 'Monitoring Enabled' : 'Muted (Disabled)'}`);
-      await loadStatus();
+      await refreshAll(false);
     } else {
       showToast(d.error || 'Toggle failed');
     }
@@ -155,18 +349,56 @@ async function toggleMonitor(key, enabled) {
   }
 }
 
+async function toggleAutoIp(entryId, enabled) {
+  try {
+    const r = await fetch('api/auto_ip/toggle', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ entry_id: entryId, enabled: enabled })
+    });
+    const d = await r.json();
+    if (d.ok) {
+      showToast(`Auto Find IP via MAC: ${enabled ? 'Enabled' : 'Disabled'}`);
+      await loadAutoIp(false);
+    } else {
+      showToast(d.error || 'Toggle failed');
+    }
+  } catch (e) {
+    showToast('Error: ' + e.message);
+  }
+}
+
+async function triggerAutoIpScan() {
+  if (scanInFlight) return;
+  scanInFlight = true;
+  renderMainPane();
+  showToast('Scanning LAN & matching MAC addresses...');
+  try {
+    const r = await fetch('api/auto_ip/scan', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+    const d = await r.json();
+    if (d.updated && d.updated.length) {
+      showToast(d.message || `Updated ${d.updated.length} device(s) & restarting HA Core`);
+    } else if (d.error) {
+      showToast('Scan error: ' + d.error);
+    } else {
+      showToast('Network scan complete');
+    }
+  } catch (e) {
+    showToast('Scan error: ' + e.message);
+  } finally {
+    scanInFlight = false;
+    await loadAutoIp(false);
+  }
+}
+
 async function reverifyLicense() {
   showToast('Checking device activation with Dealer Hub...');
   try {
     await fetch('api/verify_license', { method: 'POST' });
-    await loadStatus();
+    await refreshAll(false);
   } catch (e) {
     showToast('Verification failed: ' + e.message);
   }
-}
-
-function esc(s) {
-  return String(s == null ? '' : s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 }
 
 function renderSection(title, items) {
@@ -190,68 +422,276 @@ function renderSection(title, items) {
   return `<div class="section"><div class="section-title"><span>${esc(title)}</span><span style="color:#64748b;font-size:11px;">${items.length} item(s)</span></div>${rows}</div>`;
 }
 
-async function loadStatus() {
-  try {
-    const r = await fetch('api/status?t=' + Date.now());
-    const data = await r.json();
-    const app = document.getElementById('app');
+function renderHealingTab(data) {
+  const items = data.items || [];
+  const z2mItems = items.filter(i => i.group === 'zigbee');
+  const subsysItems = items.filter(i => i.group === 'subsystem');
+  const mediaItems = items.filter(i => i.group === 'media');
+  const addonItems = items.filter(i => i.group === 'addon');
+  const coreItems = items.filter(i => i.group === 'core');
 
-    if (!data.activated) {
-      app.innerHTML = `
-        <div class="lock-screen">
-          <div style="font-size:42px;">🔒</div>
-          <h2>Activate the device first</h2>
-          <p>This Gavasah Gateway is not activated in the Dealer Dashboard or failed hardware license validation. All Gavasah add-ons and remote services are paused until activated by your dealer.</p>
-          <div class="meta-box">
-            <div><b>Client ID:</b> ${esc(data.client_id || 'Unknown')}</div>
-            <div><b>License Status:</b> ${esc(data.activation_status || 'unactivated')}</div>
-            <div><b>Hardware MAC:</b> ${esc(data.mac_address || 'Unknown')}</div>
-            <div><b>Storage Disk ID:</b> ${esc(data.data_disk || 'Unknown')}</div>
-            <div><b>Hardware Fingerprint:</b> ${esc((data.hardware_fingerprint || '').slice(0, 24) || 'Unknown')}</div>
-          </div>
-          <button class="btn" onclick="reverifyLicense()">Re-check Activation</button>
-        </div>`;
-      return;
-    }
-
-    const items = data.items || [];
-    const z2mItems = items.filter(i => i.group === 'zigbee');
-    const subsysItems = items.filter(i => i.group === 'subsystem');
-    const mediaItems = items.filter(i => i.group === 'media');
-    const addonItems = items.filter(i => i.group === 'addon');
-    const coreItems = items.filter(i => i.group === 'core');
-
-    app.innerHTML = `
-      <div class="header">
-        <div class="brand">
-          <h1>🛡️ Gavasah Cloud Local Monitor <span class="tag">v${esc(data.version)}</span></h1>
-          <p>Client: <b>${esc(data.client_id)}</b> &bull; Toggle off any TV, audio zone, add-on, Z2M instance, or subsystem to mute local error checks, alerts &amp; auto-healing.</p>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <span class="pill pill-ok">DEVICE ACTIVATED</span>
-          <button class="btn" style="padding:7px 12px;font-size:12px;" onclick="loadStatus()">↻ Refresh</button>
-        </div>
+  return `
+    <div class="header">
+      <div class="brand">
+        <h1>🛡️ Gavasah Cloud Local Monitor <span class="tag">v${esc(data.version)}</span></h1>
+        <p>Client: <b>${esc(data.client_id)}</b> &bull; Toggle off any TV, audio zone, add-on, Z2M instance, or subsystem to mute local error checks, alerts &amp; auto-healing.</p>
       </div>
-      ${renderSection('Zigbee2MQTT Instances & Zigbee', z2mItems)}
-      ${renderSection('Automation Subsystems (KNX, Matter, Lutron, HVAC)', subsysItems)}
-      ${renderSection('TVs, Audio & Media Systems (Per-Device Mute)', mediaItems)}
-      ${renderSection('Installed Add-ons', addonItems)}
-      ${renderSection('Other Integrations & Devices', coreItems)}
+      <div style="display:flex;gap:8px;align-items:center;">
+        <span class="pill pill-ok">DEVICE ACTIVATED</span>
+        <button class="btn" onclick="refreshAll(true)">↻ Refresh</button>
+      </div>
+    </div>
+    ${renderSection('Zigbee2MQTT Instances & Zigbee', z2mItems)}
+    ${renderSection('Automation Subsystems (KNX, Matter, Lutron, HVAC)', subsysItems)}
+    ${renderSection('TVs, Audio & Media Systems (Per-Device Mute)', mediaItems)}
+    ${renderSection('Installed Add-ons', addonItems)}
+    ${renderSection('Other Integrations & Devices', coreItems)}
+  `;
+}
+
+function renderAutoIpTab(data, ipData) {
+  const d = ipData || { devices: [], last_scan_ts: 0, last_action: '', last_error: '', scanning: false, updating: false };
+  const devices = d.devices || [];
+  const onlineCount = devices.filter(x => x.status === 'online').length;
+  const offlineCount = devices.filter(x => x.status !== 'online').length;
+  const changedCount = devices.filter(x => x.ip_changed).length;
+  const enabledCount = devices.filter(x => x.auto_ip_enabled).length;
+
+  const q = ipSearch.trim().toLowerCase();
+  const filtered = devices.filter(x => {
+    if (ipFilter === 'online' && x.status !== 'online') return false;
+    if (ipFilter === 'offline' && x.status === 'online') return false;
+    if (ipFilter === 'changed' && !x.ip_changed) return false;
+    if (ipFilter === 'enabled' && !x.auto_ip_enabled) return false;
+    if (!q) return true;
+    return (
+      (x.name || '').toLowerCase().includes(q) ||
+      (x.domain || '').toLowerCase().includes(q) ||
+      (x.registered_ip || '').toLowerCase().includes(q) ||
+      (x.live_ip || '').toLowerCase().includes(q) ||
+      (x.mac || '').toLowerCase().includes(q)
+    );
+  });
+
+  const rowsHtml = filtered.length ? filtered.map(x => {
+    const isOnline = x.status === 'online';
+    const hasMac = !!x.mac;
+    const statusHtml = isOnline
+      ? `<span class="pill pill-ok">ONLINE</span>`
+      : `<span class="pill pill-err">OFFLINE</span>`;
+    const changedHtml = x.ip_changed
+      ? `<div style="margin-top:4px;"><span class="pill pill-warn">IP CHANGED</span></div>`
+      : '';
+    const liveIpHtml = isOnline && x.live_ip
+      ? `<span class="mono" style="color:${x.ip_changed ? 'var(--amber)' : 'var(--green)'};font-weight:700;">${esc(x.live_ip)}</span>`
+      : `<span class="mono" style="color:var(--red);font-weight:700;">OFFLINE</span>`;
+    const macHtml = hasMac
+      ? `<span class="mono">${esc(x.mac)}</span><div style="font-size:10px;color:var(--muted);margin-top:2px;">via ${esc(x.mac_source || 'ha')}</div>`
+      : `<span class="mono" style="color:var(--muted);">Unavailable</span>`;
+
+    return `
+      <tr>
+        <td>
+          <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span>${esc(x.name)}</span>
+            <span class="tag">${esc(x.domain)}</span>
+          </div>
+          <div style="font-size:11px;color:var(--muted);margin-top:3px;">Field: <span class="mono">${esc(x.ip_field)}</span>${x.reason ? ' &bull; ' + esc(x.reason) : ''}</div>
+        </td>
+        <td>${statusHtml}${changedHtml}</td>
+        <td>${liveIpHtml}</td>
+        <td><span class="mono">${esc(x.registered_ip)}</span></td>
+        <td>${macHtml}</td>
+        <td style="text-align:right;">
+          <label class="switch" title="${hasMac ? 'auto find ip using mac add' : 'MAC address required for Auto IP matching'}">
+            <input type="checkbox" ${x.auto_ip_enabled ? 'checked' : ''} ${hasMac ? '' : 'disabled'} onchange="toggleAutoIp('${esc(x.entry_id)}', this.checked)">
+            <span class="slider"></span>
+          </label>
+        </td>
+      </tr>
     `;
-  } catch (e) {
-    document.getElementById('app').innerHTML = `<div class="lock-screen"><h2>Connection Error</h2><p>${esc(e.message)}</p></div>`;
+  }).join('') : `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:28px;">No matching IP devices found.</td></tr>`;
+
+  return `
+    <div class="header">
+      <div class="brand">
+        <h1>🌐 Auto IP Address <span class="tag">v${esc(data.version)}</span></h1>
+        <p>Tracks all IP devices connected to HA &bull; Matches moved devices by MAC via <code>auto find ip using mac add</code> &bull; Last scan: <b>${esc(fmtAge(d.last_scan_ts))}</b></p>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button class="btn" ${scanInFlight || d.scanning || d.updating ? 'disabled' : ''} onclick="triggerAutoIpScan()">${scanInFlight || d.scanning ? 'Scanning...' : '↻ Scan & Auto-Sync'}</button>
+      </div>
+    </div>
+
+    ${d.updating ? '<div class="banner banner-warn"><span>⏳ Updating Home Assistant config entry with new IP and restarting HA Core...</span></div>' : ''}
+    ${d.last_action ? `<div class="banner banner-info"><span>✅ ${esc(d.last_action)}</span><span style="color:var(--muted);">${esc(fmtAge(d.last_update_ts))}</span></div>` : ''}
+    ${d.last_error ? `<div class="banner banner-warn"><span>⚠️ ${esc(d.last_error)}</span></div>` : ''}
+
+    <div class="stats-grid">
+      <div class="stat-card"><div class="stat-label">Total IP Devices</div><div class="stat-val">${devices.length}</div></div>
+      <div class="stat-card"><div class="stat-label">Online</div><div class="stat-val" style="color:var(--green);">${onlineCount}</div></div>
+      <div class="stat-card"><div class="stat-label">Offline</div><div class="stat-val" style="color:var(--red);">${offlineCount}</div></div>
+      <div class="stat-card"><div class="stat-label">IP Changed</div><div class="stat-val" style="color:var(--amber);">${changedCount}</div></div>
+      <div class="stat-card"><div class="stat-label">Auto-IP Enabled</div><div class="stat-val" style="color:var(--cyan);">${enabledCount}</div></div>
+    </div>
+
+    <div class="section">
+      <div class="toolbar">
+        <input id="ipSearchBox" class="search-input" type="text" placeholder="Search device, domain, live IP, registered IP, or MAC..." value="${esc(ipSearch)}" oninput="ipSearch=this.value; renderMainPanePreserveFocus();">
+        <button class="filter-btn ${ipFilter==='all'?'active':''}" onclick="setIpFilter('all')">All (${devices.length})</button>
+        <button class="filter-btn ${ipFilter==='online'?'active':''}" onclick="setIpFilter('online')">Online (${onlineCount})</button>
+        <button class="filter-btn ${ipFilter==='offline'?'active':''}" onclick="setIpFilter('offline')">Offline (${offlineCount})</button>
+        <button class="filter-btn ${ipFilter==='changed'?'active':''}" onclick="setIpFilter('changed')">IP Changed (${changedCount})</button>
+        <button class="filter-btn ${ipFilter==='enabled'?'active':''}" onclick="setIpFilter('enabled')">Enabled (${enabledCount})</button>
+      </div>
+      <div class="ip-table-wrap">
+        <table class="ip-table">
+          <thead>
+            <tr>
+              <th>Device</th>
+              <th>Status</th>
+              <th>Live IP Address</th>
+              <th>Registered IP in HA</th>
+              <th>MAC Address</th>
+              <th style="text-align:right;">Auto Find IP via MAC</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+function renderMainPanePreserveFocus() {
+  const el = document.getElementById('ipSearchBox');
+  const pos = el ? el.selectionStart : null;
+  renderMainPane();
+  const el2 = document.getElementById('ipSearchBox');
+  if (el2 && pos !== null) {
+    el2.focus();
+    el2.setSelectionRange(pos, pos);
   }
 }
 
-loadStatus();
-setInterval(loadStatus, 10000);
+function renderMainPane() {
+  const pane = document.getElementById('mainPane');
+  if (!pane || !latestStatusData) return;
+  if (activeTab === 'autoip') {
+    pane.innerHTML = renderAutoIpTab(latestStatusData, latestAutoIpData);
+  } else {
+    pane.innerHTML = renderHealingTab(latestStatusData);
+  }
+}
+
+function renderApp() {
+  const app = document.getElementById('app');
+  const data = latestStatusData;
+  if (!data) return;
+
+  if (!data.activated) {
+    app.innerHTML = `
+      <div class="lock-screen">
+        <div style="font-size:42px;">🔒</div>
+        <h2>Activate the device first</h2>
+        <p>This Gavasah Gateway is not activated in the Dealer Dashboard or failed hardware license validation. All Gavasah add-ons and remote services are paused until activated by your dealer.</p>
+        <div class="meta-box">
+          <div><b>Client ID:</b> ${esc(data.client_id || 'Unknown')}</div>
+          <div><b>License Status:</b> ${esc(data.activation_status || 'unactivated')}</div>
+          <div><b>Hardware MAC:</b> ${esc(data.mac_address || 'Unknown')}</div>
+          <div><b>Storage Disk ID:</b> ${esc(data.data_disk || 'Unknown')}</div>
+          <div><b>Hardware Fingerprint:</b> ${esc((data.hardware_fingerprint || '').slice(0, 24) || 'Unknown')}</div>
+        </div>
+        <button class="btn" onclick="reverifyLicense()">Re-check Activation</button>
+      </div>`;
+    return;
+  }
+
+  const healCount = (data.items || []).length;
+  const ipCount = ((latestAutoIpData && latestAutoIpData.devices) || []).length;
+
+  app.innerHTML = `
+    <div class="layout">
+      <aside class="sidebar">
+        <div class="side-brand">
+          <h2>🛡️ Gavasah Monitor</h2>
+          <div class="sub">${esc(data.client_id)} &bull; v${esc(data.version)}</div>
+        </div>
+        <nav class="nav-tabs">
+          <button class="nav-tab ${activeTab==='healing'?'active':''}" onclick="setTab('healing')">
+            <span>Auto Healing &amp; Alerts</span>
+            <span class="nav-badge">${healCount}</span>
+          </button>
+          <button class="nav-tab ${activeTab==='autoip'?'active':''}" onclick="setTab('autoip')">
+            <span>Auto IP Address</span>
+            <span class="nav-badge" id="sideIpCount">${ipCount || '...'}</span>
+          </button>
+        </nav>
+        <div class="side-footer">
+          <div>Status: <b style="color:var(--green);">ACTIVATED</b></div>
+          <div>Engine: <span class="mono">v${esc(data.version)}</span></div>
+        </div>
+      </aside>
+      <main class="main">
+        <div class="container" id="mainPane"></div>
+      </main>
+    </div>
+  `;
+  renderMainPane();
+}
+
+async function loadAutoIp(rerenderWhole) {
+  try {
+    const r = await fetch('api/auto_ip/status?t=' + Date.now());
+    latestAutoIpData = await r.json();
+    const badge = document.getElementById('sideIpCount');
+    if (badge) badge.textContent = (latestAutoIpData.devices || []).length;
+    if (rerenderWhole) renderApp();
+    else if (activeTab === 'autoip') renderMainPanePreserveFocus();
+  } catch (e) {
+    // ignore transient poll errors during Core restart
+  }
+}
+
+async function refreshAll(notify) {
+  try {
+    const r = await fetch('api/status?t=' + Date.now());
+    latestStatusData = await r.json();
+    if (!document.getElementById('mainPane')) {
+      renderApp();
+    } else {
+      if (activeTab === 'healing') renderMainPane();
+      else {
+        const badge = document.querySelector('.nav-tab .nav-badge');
+        if (badge) badge.textContent = (latestStatusData.items || []).length;
+      }
+    }
+    await loadAutoIp(!document.getElementById('mainPane'));
+    if (notify) showToast('Refreshed');
+  } catch (e) {
+    if (!latestStatusData) {
+      document.getElementById('app').innerHTML = `<div class="lock-screen"><h2>Connection Error</h2><p>${esc(e.message)}</p></div>`;
+    }
+  }
+}
+
+refreshAll(false);
+setInterval(() => refreshAll(false), 10000);
 </script>
 </body>
 </html>
 """
 
 
-def start_ingress_server(get_state_fn, toggle_fn, verify_fn, log_fn, port=8099):
+def start_ingress_server(
+    get_state_fn,
+    toggle_fn,
+    verify_fn,
+    log_fn,
+    port=8099,
+    auto_ip_api=None,
+):
+    """Starts the Home Assistant Sidebar Ingress HTTP server (port 8099)."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -270,6 +710,16 @@ def start_ingress_server(get_state_fn, toggle_fn, verify_fn, log_fn, port=8099):
             if path.endswith("/api/status") or path == "/api/status":
                 try:
                     self._send_json(200, get_state_fn())
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                return
+
+            if path.endswith("/api/auto_ip/status") or path == "/api/auto_ip/status":
+                try:
+                    if auto_ip_api and "get_status" in auto_ip_api:
+                        self._send_json(200, auto_ip_api["get_status"]())
+                    else:
+                        self._send_json(200, {"devices": [], "last_scan_ts": 0})
                 except Exception as e:
                     self._send_json(500, {"error": str(e)})
                 return
@@ -299,6 +749,29 @@ def start_ingress_server(get_state_fn, toggle_fn, verify_fn, log_fn, port=8099):
                     return
                 ok, res = toggle_fn(key, monitored)
                 self._send_json(200 if ok else 500, res)
+                return
+
+            if path.endswith("/api/auto_ip/toggle") or path == "/api/auto_ip/toggle":
+                entry_id = str(body.get("entry_id", "")).strip()
+                enabled = bool(body.get("enabled", False))
+                if not entry_id:
+                    self._send_json(400, {"error": "Missing entry_id"})
+                    return
+                if auto_ip_api and "toggle" in auto_ip_api:
+                    ok, res = auto_ip_api["toggle"](entry_id, enabled)
+                    self._send_json(200 if ok else 500, res)
+                else:
+                    self._send_json(501, {"error": "Auto IP engine unavailable"})
+                return
+
+            if path.endswith("/api/auto_ip/scan") or path == "/api/auto_ip/scan":
+                try:
+                    if auto_ip_api and "scan" in auto_ip_api:
+                        self._send_json(200, auto_ip_api["scan"]())
+                    else:
+                        self._send_json(501, {"error": "Auto IP engine unavailable"})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
                 return
 
             if path.endswith("/api/verify_license") or path == "/api/verify_license":

@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.3"
+ADDON_VERSION = "1.5.4"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 60
 STABILIZATION_SEC = 300
@@ -2793,18 +2793,30 @@ def main():
     # Initial Anti-Piracy Activation Verification
     verify_device_activation(opts)
 
-    # Start Home Assistant Sidebar Ingress UI (Port 8099)
+    # Start Home Assistant Sidebar Ingress UI (Port 8099) & Auto IP Engine
     try:
         from ingress_ui import start_ingress_server
+        from auto_ip_manager import (
+            auto_find_ip_using_mac_add,
+            get_auto_ip_status,
+            set_auto_ip_toggle,
+            start_auto_ip_loop,
+        )
         start_ingress_server(
             lambda: build_sidebar_monitor_state(load_options()),
             lambda k, m: set_local_unmonitored_toggle(k, m, load_options()),
             lambda: verify_device_activation(load_options()),
             log,
-            port=8099
+            port=8099,
+            auto_ip_api={
+                "get_status": lambda: get_auto_ip_status(log_fn=log),
+                "toggle": lambda eid, en: set_auto_ip_toggle(eid, en, log_fn=log),
+                "scan": lambda: auto_find_ip_using_mac_add(trigger="manual", log_fn=log),
+            },
         )
+        start_auto_ip_loop(lambda: bool(_activation_state.get("activated", False)), log_fn=log, interval=60)
     except Exception as e:
-        log(f"[!] Could not start Ingress UI: {e}")
+        log(f"[!] Could not start Ingress UI / Auto IP Engine: {e}")
 
     # Initial sync of Home Assistant External Network URL, Supervisor Toggles, and IP Ban Self-Healing
     ensure_external_url(opts)
