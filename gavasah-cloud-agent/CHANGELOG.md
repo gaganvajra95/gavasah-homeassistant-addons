@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.5] - 2026-12-06
+### Fixed
+- Avoid binding child client MAC addresses from `core.device_registry` to multi-device controllers/hubs (e.g., `tplink_omada`).
+
 ## [1.5.4] - 2026-12-06
 ### Added
 - Left-sidebar multi-tab layout in **Gavasah Cloud Local Monitor** (`Auto Healing & Alerts` and `Auto IP Address`).

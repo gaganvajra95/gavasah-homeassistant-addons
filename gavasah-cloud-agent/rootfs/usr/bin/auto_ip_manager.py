@@ -238,12 +238,12 @@ def _extract_ip_and_field(entry):
 
 
 def _build_device_registry_mac_maps(storage_dir):
-    """Maps config_entry_id -> MAC and configuration_url IP -> MAC from core.device_registry."""
-    by_entry_id = {}
+    """Maps config_entry_id -> MAC (only when unambiguous) and configuration_url IP -> MAC."""
+    macs_per_eid = {}
     by_url_ip = {}
     dr_path = os.path.join(storage_dir, "core.device_registry")
     if not os.path.exists(dr_path):
-        return by_entry_id, by_url_ip
+        return {}, by_url_ip
     try:
         dr = _load_json(dr_path, {})
         for dev in dr.get("data", {}).get("devices", []):
@@ -265,16 +265,20 @@ def _build_device_registry_mac_maps(storage_dir):
             if isinstance(sub_map, dict):
                 ce_ids.update(sub_map.keys())
             for eid in ce_ids:
-                if eid and eid not in by_entry_id:
-                    by_entry_id[eid] = mac
+                if eid:
+                    macs_per_eid.setdefault(eid, set()).add(mac)
             cu = str(dev.get("configuration_url") or "")
             if cu:
                 m = IPV4_RE.search(cu)
                 if m and _is_valid_device_ipv4(m.group(1)):
-                    by_url_ip.setdefault(m.group(1), mac)
+                    by_url_ip.setdefault(m.group(1), set()).add(mac)
     except Exception:
         pass
-    return by_entry_id, by_url_ip
+    # Only bind entry_id -> MAC via device_registry when an entry owns exactly 1 distinct MAC
+    # (prevents controllers/hubs like tplink_omada from inheriting managed client MACs).
+    by_entry_id = {eid: next(iter(ms)) for eid, ms in macs_per_eid.items() if len(ms) == 1}
+    clean_by_url_ip = {ip: next(iter(ms)) for ip, ms in by_url_ip.items() if len(ms) == 1}
+    return by_entry_id, clean_by_url_ip
 
 
 def _resolve_entry_mac(entry, reg_ip, by_entry_id, by_url_ip, learned_macs):
