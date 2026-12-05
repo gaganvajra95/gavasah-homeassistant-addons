@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.7] - 2026-12-06
+### Changed
+- Grouped devices in **Auto IP Address** tab into collapsible/titled sections by Home Assistant integration (ESPHome, Broadlink, WiZ, ONVIF, etc.).
+
+### Fixed
+- Prevented 10-second background polling refreshes from resetting scroll position back to the top of the page (skips unchanged DOM re-renders and preserves scroll/height across updates).
+
 ## [1.5.6] - 2026-12-06
 ### Changed
 - Enabled **Auto Find IP via MAC** (`auto_find_ip_using_mac_add`) toggle by default for all IP devices (with explicit opt-out preserved per device).

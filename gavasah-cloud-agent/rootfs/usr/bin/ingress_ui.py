@@ -11,7 +11,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HTML_PAGE = """<!DOCTYPE html>
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -290,12 +290,13 @@ function setTab(tab) {
   activeTab = tab;
   sessionStorage.setItem('gavasah_tab', tab);
   renderApp();
+  window.scrollTo(0, 0);
   if (tab === 'autoip') loadAutoIp(false);
 }
 
 function setIpFilter(f) {
   ipFilter = f;
-  renderMainPane();
+  renderMainPane(true);
 }
 
 function showToast(msg) {
@@ -449,31 +450,41 @@ function renderHealingTab(data) {
   `;
 }
 
-function renderAutoIpTab(data, ipData) {
-  const d = ipData || { devices: [], last_scan_ts: 0, last_action: '', last_error: '', scanning: false, updating: false };
-  const devices = d.devices || [];
-  const onlineCount = devices.filter(x => x.status === 'online').length;
-  const offlineCount = devices.filter(x => x.status !== 'online').length;
-  const changedCount = devices.filter(x => x.ip_changed).length;
-  const enabledCount = devices.filter(x => x.auto_ip_enabled).length;
+function groupLabel(dom) {
+  const map = {
+    esphome: 'ESPHome',
+    broadlink: 'Broadlink',
+    wiz: 'WiZ',
+    onvif: 'ONVIF',
+    hikvision_next: 'Hikvision',
+    knx: 'KNX',
+    apple_tv: 'Apple TV',
+    dlna_dmr: 'DLNA Media Renderer',
+    dlna_dms: 'DLNA Media Server',
+    smlight: 'SMLIGHT',
+    powertag_gateway: 'Schneider PowerTag Gateway',
+    tplink_omada: 'TP-Link Omada',
+    llmvision: 'LLM Vision / Ollama',
+    frigate: 'Frigate NVR',
+    lutron: 'Lutron',
+    lutron_caseta: 'Lutron Caseta',
+    coolmaster: 'CoolMaster',
+    shelly: 'Shelly',
+    hue: 'Philips Hue',
+    sonos: 'Sonos',
+    samsungtv: 'Samsung TV',
+    webostv: 'LG webOS TV',
+    braviatv: 'Sony Bravia TV',
+    denonavr: 'Denon AVR',
+    androidtv: 'Android TV',
+    androidtv_remote: 'Android TV Remote',
+    tasmota: 'Tasmota',
+  };
+  return map[dom] || dom.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
 
-  const q = ipSearch.trim().toLowerCase();
-  const filtered = devices.filter(x => {
-    if (ipFilter === 'online' && x.status !== 'online') return false;
-    if (ipFilter === 'offline' && x.status === 'online') return false;
-    if (ipFilter === 'changed' && !x.ip_changed) return false;
-    if (ipFilter === 'enabled' && !x.auto_ip_enabled) return false;
-    if (!q) return true;
-    return (
-      (x.name || '').toLowerCase().includes(q) ||
-      (x.domain || '').toLowerCase().includes(q) ||
-      (x.registered_ip || '').toLowerCase().includes(q) ||
-      (x.live_ip || '').toLowerCase().includes(q) ||
-      (x.mac || '').toLowerCase().includes(q)
-    );
-  });
-
-  const rowsHtml = filtered.length ? filtered.map(x => {
+function renderIpTableRows(items) {
+  return items.map(x => {
     const isOnline = x.status === 'online';
     const hasMac = !!x.mac;
     const statusHtml = isOnline
@@ -510,13 +521,89 @@ function renderAutoIpTab(data, ipData) {
         </td>
       </tr>
     `;
-  }).join('') : `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:28px;">No matching IP devices found.</td></tr>`;
+  }).join('');
+}
+
+function renderAutoIpTab(data, ipData) {
+  const d = ipData || { devices: [], last_scan_ts: 0, last_action: '', last_error: '', scanning: false, updating: false };
+  const devices = d.devices || [];
+  const onlineCount = devices.filter(x => x.status === 'online').length;
+  const offlineCount = devices.filter(x => x.status !== 'online').length;
+  const changedCount = devices.filter(x => x.ip_changed).length;
+  const enabledCount = devices.filter(x => x.auto_ip_enabled).length;
+
+  const q = ipSearch.trim().toLowerCase();
+  const filtered = devices.filter(x => {
+    if (ipFilter === 'online' && x.status !== 'online') return false;
+    if (ipFilter === 'offline' && x.status === 'online') return false;
+    if (ipFilter === 'changed' && !x.ip_changed) return false;
+    if (ipFilter === 'enabled' && !x.auto_ip_enabled) return false;
+    if (!q) return true;
+    return (
+      (x.name || '').toLowerCase().includes(q) ||
+      (x.domain || '').toLowerCase().includes(q) ||
+      (x.registered_ip || '').toLowerCase().includes(q) ||
+      (x.live_ip || '').toLowerCase().includes(q) ||
+      (x.mac || '').toLowerCase().includes(q)
+    );
+  });
+
+  // Group filtered devices by integration (domain)
+  const grouped = {};
+  for (const x of filtered) {
+    const dom = x.domain || 'other';
+    if (!grouped[dom]) grouped[dom] = [];
+    grouped[dom].push(x);
+  }
+  const groupKeys = Object.keys(grouped).sort((a, b) => {
+    const aChg = grouped[a].some(x => x.ip_changed) ? 0 : 1;
+    const bChg = grouped[b].some(x => x.ip_changed) ? 0 : 1;
+    if (aChg !== bChg) return aChg - bChg;
+    return groupLabel(a).localeCompare(groupLabel(b));
+  });
+
+  const groupsHtml = groupKeys.length ? groupKeys.map(dom => {
+    const list = [...grouped[dom]].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    const gOnline = list.filter(x => x.status === 'online').length;
+    const gOffline = list.length - gOnline;
+    const gChanged = list.filter(x => x.ip_changed).length;
+    return `
+      <div class="section">
+        <div class="section-title">
+          <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>${esc(groupLabel(dom))}</span>
+            <span class="tag">${esc(dom)}</span>
+          </span>
+          <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <span class="pill pill-ok">${gOnline} ONLINE</span>
+            ${gOffline ? `<span class="pill pill-err">${gOffline} OFFLINE</span>` : ''}
+            ${gChanged ? `<span class="pill pill-warn">${gChanged} CHANGED</span>` : ''}
+          </span>
+        </div>
+        <div class="ip-table-wrap">
+          <table class="ip-table">
+            <thead>
+              <tr>
+                <th>Device</th>
+                <th>Status</th>
+                <th>Live IP Address</th>
+                <th>Registered IP in HA</th>
+                <th>MAC Address</th>
+                <th style="text-align:right;">Auto Find IP via MAC</th>
+              </tr>
+            </thead>
+            <tbody>${renderIpTableRows(list)}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }).join('') : `<div class="section" style="text-align:center;color:var(--muted);padding:28px;">No matching IP devices found.</div>`;
 
   return `
     <div class="header">
       <div class="brand">
         <h1>🌐 Auto IP Address <span class="tag">v${esc(data.version)}</span></h1>
-        <p>Tracks all IP devices connected to HA &bull; Matches moved devices by MAC via <code>auto find ip using mac add</code> &bull; Last scan: <b>${esc(fmtAge(d.last_scan_ts))}</b></p>
+        <p>Grouped by integration &bull; Matches moved devices via <code>auto find ip using mac add</code> &bull; Last scan: <b id="lastScanAge" data-ts="${d.last_scan_ts || 0}"></b></p>
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
         <button class="btn" ${scanInFlight || d.scanning || d.updating ? 'disabled' : ''} onclick="triggerAutoIpScan()">${scanInFlight || d.scanning ? 'Scanning...' : '↻ Scan & Auto-Sync'}</button>
@@ -524,7 +611,7 @@ function renderAutoIpTab(data, ipData) {
     </div>
 
     ${d.updating ? '<div class="banner banner-warn"><span>⏳ Updating Home Assistant config entry with new IP and restarting HA Core...</span></div>' : ''}
-    ${d.last_action ? `<div class="banner banner-info"><span>✅ ${esc(d.last_action)}</span><span style="color:var(--muted);">${esc(fmtAge(d.last_update_ts))}</span></div>` : ''}
+    ${d.last_action ? `<div class="banner banner-info"><span>✅ ${esc(d.last_action)}</span><span id="lastUpdateAge" data-ts="${d.last_update_ts || 0}" style="color:var(--muted);"></span></div>` : ''}
     ${d.last_error ? `<div class="banner banner-warn"><span>⚠️ ${esc(d.last_error)}</span></div>` : ''}
 
     <div class="stats-grid">
@@ -535,38 +622,50 @@ function renderAutoIpTab(data, ipData) {
       <div class="stat-card"><div class="stat-label">Auto-IP Enabled</div><div class="stat-val" style="color:var(--cyan);">${enabledCount}</div></div>
     </div>
 
-    <div class="section">
-      <div class="toolbar">
-        <input id="ipSearchBox" class="search-input" type="text" placeholder="Search device, domain, live IP, registered IP, or MAC..." value="${esc(ipSearch)}" oninput="ipSearch=this.value; renderMainPanePreserveFocus();">
+    <div class="section" style="padding:12px 16px;">
+      <div class="toolbar" style="margin-bottom:0;">
+        <input id="ipSearchBox" class="search-input" type="text" placeholder="Search device, integration, live IP, registered IP, or MAC..." value="${esc(ipSearch)}" oninput="ipSearch=this.value; renderMainPanePreserveFocus();">
         <button class="filter-btn ${ipFilter==='all'?'active':''}" onclick="setIpFilter('all')">All (${devices.length})</button>
         <button class="filter-btn ${ipFilter==='online'?'active':''}" onclick="setIpFilter('online')">Online (${onlineCount})</button>
         <button class="filter-btn ${ipFilter==='offline'?'active':''}" onclick="setIpFilter('offline')">Offline (${offlineCount})</button>
         <button class="filter-btn ${ipFilter==='changed'?'active':''}" onclick="setIpFilter('changed')">IP Changed (${changedCount})</button>
         <button class="filter-btn ${ipFilter==='enabled'?'active':''}" onclick="setIpFilter('enabled')">Enabled (${enabledCount})</button>
       </div>
-      <div class="ip-table-wrap">
-        <table class="ip-table">
-          <thead>
-            <tr>
-              <th>Device</th>
-              <th>Status</th>
-              <th>Live IP Address</th>
-              <th>Registered IP in HA</th>
-              <th>MAC Address</th>
-              <th style="text-align:right;">Auto Find IP via MAC</th>
-            </tr>
-          </thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
-      </div>
     </div>
+
+    ${groupsHtml}
   `;
+}
+
+function updateDynamicTimestamps() {
+  const sEl = document.getElementById('lastScanAge');
+  if (sEl) sEl.textContent = fmtAge(parseInt(sEl.getAttribute('data-ts') || '0', 10));
+  const uEl = document.getElementById('lastUpdateAge');
+  if (uEl) uEl.textContent = fmtAge(parseInt(uEl.getAttribute('data-ts') || '0', 10));
+}
+
+function getScrollPos() {
+  const mainEl = document.querySelector('.main');
+  return {
+    wx: window.scrollX || window.pageXOffset || 0,
+    wy: window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0,
+    mx: mainEl ? mainEl.scrollLeft : 0,
+    my: mainEl ? mainEl.scrollTop : 0,
+  };
+}
+
+function restoreScrollPos(pos) {
+  window.scrollTo(pos.wx, pos.wy);
+  if (document.documentElement) document.documentElement.scrollTop = pos.wy;
+  if (document.body) document.body.scrollTop = pos.wy;
+  const mainEl = document.querySelector('.main');
+  if (mainEl) mainEl.scrollTop = pos.my;
 }
 
 function renderMainPanePreserveFocus() {
   const el = document.getElementById('ipSearchBox');
   const pos = el ? el.selectionStart : null;
-  renderMainPane();
+  renderMainPane(true);
   const el2 = document.getElementById('ipSearchBox');
   if (el2 && pos !== null) {
     el2.focus();
@@ -574,14 +673,30 @@ function renderMainPanePreserveFocus() {
   }
 }
 
-function renderMainPane() {
+function renderMainPane(forceRender) {
   const pane = document.getElementById('mainPane');
   if (!pane || !latestStatusData) return;
-  if (activeTab === 'autoip') {
-    pane.innerHTML = renderAutoIpTab(latestStatusData, latestAutoIpData);
-  } else {
-    pane.innerHTML = renderHealingTab(latestStatusData);
+  const newHtml = activeTab === 'autoip'
+    ? renderAutoIpTab(latestStatusData, latestAutoIpData)
+    : renderHealingTab(latestStatusData);
+
+  // Skip DOM replacement completely if nothing changed (prevents scroll jump on 10s poll)
+  if (!forceRender && pane._lastHtml === newHtml) {
+    updateDynamicTimestamps();
+    return;
   }
+
+  const sc = getScrollPos();
+  const prevH = pane.offsetHeight;
+  if (prevH > 0) pane.style.minHeight = prevH + 'px';
+  pane.innerHTML = newHtml;
+  pane._lastHtml = newHtml;
+  updateDynamicTimestamps();
+  restoreScrollPos(sc);
+  requestAnimationFrame(() => {
+    restoreScrollPos(sc);
+    pane.style.minHeight = '';
+  });
 }
 
 function renderApp() {
