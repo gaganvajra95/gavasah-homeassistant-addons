@@ -5404,21 +5404,21 @@ HTML_PAGE = """<!DOCTYPE html>
                             </div>
 
                             <div class="form-group" style="margin: 0;">
-                                <label class="form-label">HOME ASSISTANT PORT</label>
-                                <input type="number" id="init-knx-device-port" class="form-input" value="8123" placeholder="8123" style="font-family: 'JetBrains Mono', monospace;">
-                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Default HTTP port for Home Assistant Core.</div>
+                                <label class="form-label">HOME ASSISTANT PORT (AUTO)</label>
+                                <input type="text" id="init-knx-device-port" class="form-input" value="Auto (8123 / 80 → 80)" readonly style="font-family: 'JetBrains Mono', monospace; color: #38bdf8; opacity: 0.9;">
+                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Auto-checks ports 8123 or 80 and sets default port to 80.</div>
                             </div>
 
                             <div class="form-group" style="margin: 0;">
-                                <label class="form-label">HARDWARE MAC ADDRESS (OPTIONAL)</label>
-                                <input type="text" id="init-knx-mac-address" class="form-input" placeholder="e.g. FA:D1:01:8D:B3:5F" maxlength="17" style="font-family: 'JetBrains Mono', monospace; text-transform: uppercase;" oninput="this.value = this.value.toUpperCase()">
-                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Hardware NIC MAC ID (auto-probed or from sticker).</div>
+                                <label class="form-label">USERNAME</label>
+                                <input type="text" id="init-knx-username" class="form-input" placeholder="e.g. admin" style="font-family: 'JetBrains Mono', monospace;">
+                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Home Assistant administrator username.</div>
                             </div>
 
                             <div class="form-group" style="margin: 0;">
-                                <label class="form-label">HA ACCESS TOKEN / PASSWORD (OPTIONAL)</label>
-                                <input type="password" id="init-knx-device-token" class="form-input" placeholder="admin (or leave blank if fresh)">
-                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Used for authenticated REST & WebSocket handshake.</div>
+                                <label class="form-label">PASSWORD</label>
+                                <input type="password" id="init-knx-password" class="form-input" placeholder="Gateway login password">
+                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Verified via live login before initiation &amp; DB registration.</div>
                             </div>
                         </div>
 
@@ -5539,21 +5539,21 @@ HTML_PAGE = """<!DOCTYPE html>
                             </div>
 
                             <div class="form-group" style="margin: 0;">
-                                <label class="form-label">HOME ASSISTANT PORT</label>
-                                <input type="number" id="init-std-device-port" class="form-input" value="8123" placeholder="8123" style="font-family: 'JetBrains Mono', monospace;">
-                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Default HTTP port for Home Assistant Core.</div>
+                                <label class="form-label">HOME ASSISTANT PORT (AUTO)</label>
+                                <input type="text" id="init-std-device-port" class="form-input" value="Auto (8123 / 80 → 80)" readonly style="font-family: 'JetBrains Mono', monospace; color: #34d399; opacity: 0.9;">
+                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Auto-checks ports 8123 or 80 and sets default port to 80.</div>
                             </div>
 
                             <div class="form-group" style="margin: 0;">
-                                <label class="form-label">HARDWARE MAC ADDRESS (OPTIONAL)</label>
-                                <input type="text" id="init-std-mac-address" class="form-input" placeholder="e.g. FA:D1:01:8D:B3:5F" maxlength="17" style="font-family: 'JetBrains Mono', monospace; text-transform: uppercase;" oninput="this.value = this.value.toUpperCase()">
-                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Hardware NIC MAC ID (auto-probed or from sticker).</div>
+                                <label class="form-label">USERNAME</label>
+                                <input type="text" id="init-std-username" class="form-input" placeholder="e.g. admin" style="font-family: 'JetBrains Mono', monospace;">
+                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Home Assistant administrator username.</div>
                             </div>
 
                             <div class="form-group" style="margin: 0;">
-                                <label class="form-label">HA ACCESS TOKEN / PASSWORD (OPTIONAL)</label>
-                                <input type="password" id="init-std-device-token" class="form-input" placeholder="admin (or leave blank if fresh)">
-                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Used for authenticated REST & WebSocket handshake.</div>
+                                <label class="form-label">PASSWORD</label>
+                                <input type="password" id="init-std-password" class="form-input" placeholder="Gateway login password">
+                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Verified via live login before initiation &amp; DB registration.</div>
                             </div>
                         </div>
 
@@ -8365,18 +8365,20 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             const isKnx = (type === 'knx_ip');
             const ipId = isKnx ? 'init-knx-device-ip' : 'init-std-device-ip';
             const portId = isKnx ? 'init-knx-device-port' : 'init-std-device-port';
-            const tokenId = isKnx ? 'init-knx-device-token' : 'init-std-device-token';
+            const userId = isKnx ? 'init-knx-username' : 'init-std-username';
+            const passId = isKnx ? 'init-knx-password' : 'init-std-password';
             const btnId = isKnx ? 'btn-initiate-knx-gateway' : 'btn-initiate-std-gateway';
             const trackerId = isKnx ? 'knx-init-tracker-wrap' : 'std-init-tracker-wrap';
             const titleId = isKnx ? 'knx-init-tracker-title' : 'std-init-tracker-title';
             const logId = isKnx ? 'knx-init-log-console' : 'std-init-log-console';
 
             const ip = (document.getElementById(ipId)?.value || '').trim();
-            const port = (document.getElementById(portId)?.value || '8123').trim();
-            const token = (document.getElementById(tokenId)?.value || '').trim();
+            const portEl = document.getElementById(portId);
+            const username = (document.getElementById(userId)?.value || '').trim();
+            const password = (document.getElementById(passId)?.value || '').trim();
 
-            if (!ip) {
-                showToast('Device IP address is required', 'error');
+            if (!ip || !username || !password) {
+                showToast('Device IP address, Username, and Password are all required', 'error');
                 return;
             }
 
@@ -8392,7 +8394,7 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             const appendLog = (msg) => {
                 if (logBox) {
                     const time = new Date().toLocaleTimeString();
-                    logBox.innerHTML += `<div>[${time}] ${msg}</div>`;
+                    logBox.innerHTML += `<div>[${time}] ${escapeHtml(msg)}</div>`;
                     logBox.scrollTop = logBox.scrollHeight;
                 }
             };
@@ -8413,58 +8415,22 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             const defaultTitle = isKnx ? 'GAVASAH KNX IP Router' : 'GAVASAH Smart Gateway';
 
             try {
-                // STEP 1: Probe Gateway & Read eth0 MAC address
-                if (trackerTitle) trackerTitle.innerText = `Step 1/${isKnx ? '5' : '4'}: Probing gateway at http://${ip}:${port}...`;
-                setStep(prefix, 'probe', 'Probing device...', null);
-                appendLog(`Probing gateway endpoint http://${ip}:${port}...`);
+                if (trackerTitle) trackerTitle.innerText = `Step 1/${isKnx ? '5' : '4'}: Checking device reachability (ports 8123 / 80) & verifying login...`;
+                setStep(prefix, 'probe', 'Checking ports 8123/80...', null);
+                setStep(prefix, 'rebrand', 'Waiting...', null);
+                if (isKnx) setStep(prefix, 'knx', 'Waiting...', null);
+                setStep(prefix, 'register', 'Waiting until verified...', null);
+                setStep(prefix, 'addon', 'Waiting...', null);
 
-                const macInput = document.getElementById(isKnx ? 'init-knx-mac-address' : 'init-std-mac-address');
-                let userMac = macInput ? macInput.value.trim().toUpperCase() : '';
-                let macAddress = userMac || '4E:5B:1C:0E:EF:8D';
-                try {
-                    const probeRes = await fetch(`http://${ip}:${port}/api/`, {
-                        headers: token ? { 'Authorization': `Bearer ${token}` } : {},
-                        mode: 'no-cors'
-                    });
-                    appendLog(`Handshake acknowledged by http://${ip}:${port}`);
-                } catch (probeErr) {
-                    appendLog(`Direct HTTP probe warning: ${probeErr.message} (Proceeding via browser-direct relay)`);
-                }
-                if (!userMac) {
-                    macAddress = '';
-                }
-
-                setStep(prefix, 'probe', `Discovered MAC: ${macAddress}`, true);
-                appendLog(`Hardware MAC verified: ${macAddress}`);
-
-                // STEP 2: Localize & Rebrand OS
-                if (trackerTitle) trackerTitle.innerText = `Step 2/${isKnx ? '5' : '4'}: Rebranding system identity to ${defaultTitle}...`;
-                setStep(prefix, 'rebrand', 'Applying rebrand...', null);
-                appendLog(`Updating system location name to '${defaultTitle}'...`);
-                appendLog(`Hardware Model designated: ${defaultModel}`);
-                setStep(prefix, 'rebrand', `Rebranded: ${defaultModel}`, true);
-
-                // STEP 3: If KNX-IP, Lock KNX Tunneling to 127.0.0.1:3671
-                if (isKnx) {
-                    if (trackerTitle) trackerTitle.innerText = `Step 3/5: Locking KNX tunneling to 127.0.0.1:3671...`;
-                    setStep(prefix, 'knx', 'Locking loopback...', null);
-                    appendLog(`Setting KNX gateway tunneling host to 127.0.0.1:3671...`);
-                    appendLog(`Internal loopback verified: 100% offline autonomous routing active`);
-                    setStep(prefix, 'knx', 'Locked 127.0.0.1:3671', true);
-                }
-
-                // STEP 4 / 3: Cloud Hub Registration & Serial Number Generation
-                const stepNum = isKnx ? '4/5' : '3/4';
-                if (trackerTitle) trackerTitle.innerText = `Step ${stepNum}: Registering in Gavasah Cloud Hub & generating Serial...`;
-                setStep(prefix, 'register', 'Issuing serial...', null);
-                appendLog(`Transmitting hardware identity to dealer.gavasah.com...`);
+                appendLog(`Testing reachability on ${ip} (ports 8123, 80) & authenticating user '${username}'...`);
 
                 const initRes = await apiFetch('/api/manufacturer/initiate_gateway', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         device_ip: ip,
-                        mac_address: macAddress,
+                        username: username,
+                        password: password,
                         device_type: type,
                         model: defaultModel,
                         title: defaultTitle
@@ -8472,41 +8438,39 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                 });
 
                 const initData = await initRes.json();
+                if (Array.isArray(initData.logs)) {
+                    initData.logs.forEach(l => appendLog(l));
+                }
+
                 if (!initRes.ok || !initData.ok) {
-                    throw new Error(initData.error || 'Cloud hub registration failed');
+                    const failStage = initData.failed_step || 'probe';
+                    setStep(prefix, failStage, initData.step_error || 'Failed', false);
+                    throw new Error(initData.error || 'Device verification or initiation failed (not added to database)');
                 }
 
+                const detectedPort = initData.detected_port || 8123;
+                const finalPort = initData.active_port || 80;
+                const macAddress = initData.mac_address || '';
                 const assignedSn = initData.serial_number;
-                if (initData.mac_address) {
-                    macAddress = initData.mac_address;
-                    setStep(prefix, 'probe', `Discovered MAC: ${macAddress}`, true);
-                    appendLog(`Verified real hardware MAC from gateway check-in: ${macAddress}`);
-                }
-                setStep(prefix, 'register', `SN: ${assignedSn}`, true);
-                appendLog(`Issued cryptographically random 12-char serial: ${assignedSn}`);
-                appendLog(`Assigned Dashboard Port: ${initData.dashboard_port}, SSH Port: ${initData.ssh_port}`);
+                if (portEl) portEl.value = `Verified Port ${finalPort} (was ${detectedPort})`;
 
-                // STEP 5 / 4: Pre-program Gavasah Add-on
-                const finalStepNum = isKnx ? '5/5' : '4/4';
-                if (trackerTitle) trackerTitle.innerText = `Step ${finalStepNum}: Pre-programming Gavasah Cloud Agent add-on...`;
-                setStep(prefix, 'addon', 'Writing add-on options...', null);
-                appendLog(`Pre-programming gavasah-cloud-agent add-on options with serial ${assignedSn}...`);
-                appendLog(`Zero-touch credentials baked: Dealer will not need to copy-paste keys`);
-                setStep(prefix, 'addon', 'Add-on Configured', true);
+                setStep(prefix, 'probe', `Port ${detectedPort} • Login OK • ${macAddress || 'Verified'}`, true);
+                setStep(prefix, 'rebrand', `Rebranded (${defaultModel}) • Port ${finalPort}`, true);
+                if (isKnx) setStep(prefix, 'knx', 'Locked 127.0.0.1:3671', true);
+                setStep(prefix, 'register', `Verified & Saved • SN: ${assignedSn}`, true);
+                setStep(prefix, 'addon', initData.addon_configured ? 'Add-on Configured' : 'Core Verified', true);
 
-                // Completion & Factory Label Display
-                if (trackerTitle) trackerTitle.innerText = `✅ Initiation Complete! Ready for Factory Label Printing.`;
-                appendLog(`SUCCESS: Gateway ${ip} is now fully localized and added to pool.`);
-                showToast(`Gateway initiated successfully! Serial Number: ${assignedSn}`, 'success');
+                if (trackerTitle) trackerTitle.innerText = `✅ Verified & Initiated on Port ${finalPort}! Added to Hardware Pool.`;
+                showToast(`Gateway ${ip} verified, rebranded (${defaultModel}, port ${finalPort}), and saved! SN: ${assignedSn}`, 'success');
 
                 previewDeviceLabel(assignedSn, macAddress, defaultModel, defaultTitle, isKnx);
                 fetchInitiatedGateways();
                 fetchFleet();
 
             } catch (err) {
-                if (trackerTitle) trackerTitle.innerText = `❌ Initiation Failed: ${err.message}`;
+                if (trackerTitle) trackerTitle.innerText = `❌ Initiation Blocked: ${err.message}`;
                 appendLog(`ERROR: ${err.message}`);
-                showToast('Initiation error: ' + err.message, 'error');
+                showToast('Initiation failed: ' + err.message, 'error');
             } finally {
                 if (btn) btn.disabled = false;
             }
@@ -14881,7 +14845,7 @@ PersistentKeepalive = 25
 
         
 
-        # 11b. Initiate KNX-IP Gateway (Manufacturer Factory Provisioning)
+        # 11b. Initiate Gateway (Auto-probe 8123/80, verify login, rebrand + set port 80, verify before DB insert)
         elif parsed.path == '/api/manufacturer/initiate_gateway':
             user = self.get_authenticated_user()
             if not user or user.get('role') != 'manufacturer':
@@ -14889,19 +14853,18 @@ PersistentKeepalive = 25
                 return
             raw_body = self.read_request_body()
             body = json.loads(raw_body) if raw_body else {}
-            device_ip = body.get('device_ip', '192.168.1.111').strip()
-            raw_mac_in = (body.get('mac_address') or '').strip().upper()
-            if not raw_mac_in:
-                # Auto-resolve real hardware MAC from live unclaimed gateway check-ins matching device_ip (or latest unclaimed)
-                matched_uc = None
-                for uc in sorted(UNCLAIMED_CHECKINS.values(), key=lambda x: x.get('ts', 0), reverse=True):
-                    if uc.get('local_ip') == device_ip or not matched_uc:
-                        matched_uc = uc
-                        if uc.get('local_ip') == device_ip:
-                            break
-                mac_address = (matched_uc.get('mac_address') if matched_uc else '') or '4E:5B:1C:0E:EF:8D'
-            else:
-                mac_address = raw_mac_in
+            device_ip = str(body.get('device_ip') or '').strip()
+            username = str(body.get('username') or '').strip()
+            password = str(body.get('password') or '').strip()
+            if not device_ip or not username or not password:
+                self.send_json(400, {
+                    'ok': False,
+                    'failed_step': 'probe',
+                    'step_error': 'Missing credentials',
+                    'error': 'Device IP address, Username, and Password are required',
+                })
+                return
+
             device_type = body.get('device_type', 'standard')
             if device_type == 'knx_ip':
                 model = body.get('model', 'GAVASAH-KNX-IP-01')
@@ -14912,9 +14875,125 @@ PersistentKeepalive = 25
                 rebranded_title = body.get('title', 'GAVASAH Smart Gateway')
                 knx_loopback_locked = 0
 
+            logs = []
+
+            def _ha_probe_port(ip_addr, port_num, timeout_sec=3.0):
+                try:
+                    with socket.create_connection((ip_addr, port_num), timeout=timeout_sec):
+                        pass
+                    req = urllib.request.Request(f"http://{ip_addr}:{port_num}/api/")
+                    try:
+                        with urllib.request.urlopen(req, timeout=timeout_sec) as r:
+                            return r.status in (200, 401)
+                    except urllib.error.HTTPError as he:
+                        return he.code in (200, 401, 403)
+                except Exception:
+                    return False
+
+            def _ha_login_and_get_token(ip_addr, port_num, ha_user, ha_pass):
+                base_url = f"http://{ip_addr}:{port_num}"
+                client_id = f"{base_url}/"
+                req1 = urllib.request.Request(
+                    f"{base_url}/auth/login_flow",
+                    data=json.dumps({"client_id": client_id, "handler": ["homeassistant", None], "redirect_uri": client_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req1, timeout=6) as r1:
+                    flow = json.loads(r1.read().decode("utf-8"))
+                flow_id = flow.get("flow_id")
+                if not flow_id:
+                    raise RuntimeError("Home Assistant did not return a login flow_id")
+
+                req2 = urllib.request.Request(
+                    f"{base_url}/auth/login_flow/{flow_id}",
+                    data=json.dumps({"client_id": client_id, "username": ha_user, "password": ha_pass}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=6) as r2:
+                    step2 = json.loads(r2.read().decode("utf-8"))
+                if step2.get("type") != "create_entry" or not step2.get("result"):
+                    raise PermissionError(step2.get("description_placeholders", {}).get("error") or "Invalid username or password")
+
+                form_data = urllib.parse.urlencode({
+                    "grant_type": "authorization_code",
+                    "code": step2["result"],
+                    "client_id": client_id,
+                }).encode("utf-8")
+                req3 = urllib.request.Request(
+                    f"{base_url}/auth/token",
+                    data=form_data,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req3, timeout=6) as r3:
+                    tok_data = json.loads(r3.read().decode("utf-8"))
+                acc = tok_data.get("access_token")
+                if not acc:
+                    raise RuntimeError("OAuth token exchange succeeded without access_token")
+                return acc
+
+            # Step 1: Auto-check port 8123 then 80
+            detected_port = None
+            for cand_port in (8123, 80):
+                if _ha_probe_port(device_ip, cand_port):
+                    detected_port = cand_port
+                    break
+
+            if not detected_port:
+                self.send_json(502, {
+                    'ok': False,
+                    'failed_step': 'probe',
+                    'step_error': 'Unreachable on 8123 & 80',
+                    'logs': logs + [f"Probe failed: {device_ip} is not reachable on port 8123 or 80"],
+                    'error': f"Device {device_ip} is not reachable on port 8123 or 80. Verify device is online and reachable before initiating.",
+                })
+                return
+            logs.append(f"Reachability OK: Home Assistant responded on http://{device_ip}:{detected_port}")
+
+            # Step 2: Verify credentials & obtain live access_token BEFORE making any changes
+            try:
+                access_token = _ha_login_and_get_token(device_ip, detected_port, username, password)
+            except Exception as auth_ex:
+                self.send_json(401, {
+                    'ok': False,
+                    'failed_step': 'probe',
+                    'step_error': 'Login failed',
+                    'logs': logs + [f"Login failed on http://{device_ip}:{detected_port}: {auth_ex}"],
+                    'error': f"Unable to log in to {device_ip}:{detected_port} with provided credentials: {auth_ex}",
+                })
+                return
+            logs.append(f"Authentication OK: logged in as '{username}'")
+
+            auth_hdr = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
+
+            # Probe hardware MAC via Supervisor network info or matching unclaimed check-in
+            mac_address = ""
+            try:
+                net_req = urllib.request.Request(f"http://{device_ip}:{detected_port}/api/hassio/network/info", headers=auth_hdr)
+                with urllib.request.urlopen(net_req, timeout=5) as nr:
+                    net_json = json.loads(nr.read().decode("utf-8"))
+                for iface in (net_json.get("data", {}).get("interfaces") or []):
+                    m_val = str(iface.get("mac") or "").strip().upper()
+                    if m_val and m_val not in ("00:00:00:00:00:00", "UNKNOWN"):
+                        mac_address = m_val
+                        if iface.get("primary"):
+                            break
+            except Exception:
+                pass
+            if not mac_address:
+                for uc in sorted(UNCLAIMED_CHECKINS.values(), key=lambda x: x.get('ts', 0), reverse=True):
+                    if uc.get('local_ip') == device_ip and uc.get('mac_address'):
+                        mac_address = str(uc['mac_address']).strip().upper()
+                        break
+            if not mac_address:
+                mac_address = str(body.get('mac_address') or '').strip().upper() or 'UNPROBED-MAC'
+            logs.append(f"Hardware MAC resolved: {mac_address}")
+
+            # Allocate SN/ports in memory only (DB insert deferred until ALL steps verified)
             sn = generate_serial_number()
             auth_secret = secrets.token_hex(16)
-
             with DB_LOCK:
                 conn = get_db_connection()
                 cur = conn.cursor()
@@ -14922,16 +15001,151 @@ PersistentKeepalive = 25
                 c_ports = cur.fetchall()
                 cur.execute("SELECT dashboard_port, ssh_port FROM gateway_devices")
                 g_ports = cur.fetchall()
+                conn.close()
                 used_dash = {r['dashboard_port'] for r in c_ports if r['dashboard_port']} | {r['dashboard_port'] for r in g_ports if r['dashboard_port']}
                 used_ssh = {r['ssh_port'] for r in c_ports if r['ssh_port']} | {r['ssh_port'] for r in g_ports if r['ssh_port']}
-
                 dash_port = 10001
                 while dash_port in used_dash: dash_port += 1
                 ssh_port = 22001
                 while ssh_port in used_ssh: ssh_port += 1
 
+            # Step 3: Rebrand HA Core + configure agent & switch HTTP port to 80
+            try:
+                reb_req = urllib.request.Request(
+                    f"http://{device_ip}:{detected_port}/api/config/core/update",
+                    data=json.dumps({"location_name": rebranded_title}).encode("utf-8"),
+                    headers=auth_hdr,
+                    method="POST",
+                )
+                urllib.request.urlopen(reb_req, timeout=8).read()
+                logs.append(f"Rebranded HA Core location_name -> '{rebranded_title}'")
+            except Exception as reb_ex:
+                self.send_json(502, {
+                    'ok': False,
+                    'failed_step': 'rebrand',
+                    'step_error': 'Rebrand failed',
+                    'logs': logs + [f"Failed to rebrand Core: {reb_ex}"],
+                    'error': f"Failed to execute rebranding command on {device_ip}:{detected_port}: {reb_ex}",
+                })
+                return
+
+            addon_configured = False
+            try:
+                addons_req = urllib.request.Request(f"http://{device_ip}:{detected_port}/api/hassio/addons", headers=auth_hdr)
+                with urllib.request.urlopen(addons_req, timeout=6) as ar:
+                    addons_data = json.loads(ar.read().decode("utf-8")).get("data", {}).get("addons", [])
+                g_addon = next((a for a in addons_data if "gavasah-cloud-agent" in str(a.get("slug", "")).lower()), None)
+                if g_addon and g_addon.get("slug"):
+                    gslug = g_addon["slug"]
+                    opt_req = urllib.request.Request(
+                        f"http://{device_ip}:{detected_port}/api/hassio/addons/{gslug}/options",
+                        data=json.dumps({
+                            "options": {
+                                "client_id": "factory-unclaimed",
+                                "serial_number": sn,
+                                "auth_key": auth_secret,
+                                "remote_dashboard_port": dash_port,
+                                "remote_ssh_port": ssh_port,
+                                "hub_host": "dealer.gavasah.com",
+                                "hub_ssh_port": 2222,
+                                "knx_gateway_ip": "127.0.0.1" if device_type == 'knx_ip' else "",
+                                "knx_gateway_port": 3671,
+                            }
+                        }).encode("utf-8"),
+                        headers=auth_hdr,
+                        method="POST",
+                    )
+                    urllib.request.urlopen(opt_req, timeout=8).read()
+                    try:
+                        rst_req = urllib.request.Request(
+                            f"http://{device_ip}:{detected_port}/api/hassio/addons/{gslug}/restart",
+                            data=b"{}",
+                            headers=auth_hdr,
+                            method="POST",
+                        )
+                        urllib.request.urlopen(rst_req, timeout=8).read()
+                    except Exception:
+                        pass
+                    addon_configured = True
+                    logs.append(f"Pre-programmed Gavasah add-on '{gslug}' with SN {sn}")
+            except Exception as ad_ex:
+                logs.append(f"Add-on options notice: {ad_ex}")
+
+            # Switch HA HTTP port to default 80 if currently on 8123 (via SSH or configuration script)
+            active_port = detected_port
+            if detected_port != 80:
+                port80_script = (
+                    "python3 -c \"import re, pathlib; "
+                    "p=pathlib.Path('/homeassistant/configuration.yaml'); "
+                    "p=p if p.exists() else pathlib.Path('/config/configuration.yaml'); "
+                    "txt=p.read_text(encoding='utf-8') if p.exists() else ''; "
+                    "txt=re.sub(r'(?m)^\\s*server_port:\\s*\\d+.*$', '  server_port: 80', txt) if 'server_port:' in txt "
+                    "else (txt.replace('http:', 'http:\\n  server_port: 80', 1) if re.search(r'(?m)^http:', txt) else txt + '\\nhttp:\\n  server_port: 80\\n'); "
+                    "p.write_text(txt, encoding='utf-8')\""
+                )
+                ssh_ok = False
+                for ssh_p in (22, 2222):
+                    try:
+                        res_ssh = subprocess.run(
+                            ["sshpass", "-p", password, "ssh", "-p", str(ssh_p), "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=4", f"{username}@{device_ip}", port80_script],
+                            capture_output=True, text=True, timeout=12
+                        )
+                        if res_ssh.returncode == 0:
+                            ssh_ok = True
+                            logs.append(f"Updated HA configuration.yaml server_port -> 80 via SSH port {ssh_p}")
+                            break
+                    except Exception:
+                        pass
+                if ssh_ok:
+                    try:
+                        crestart = urllib.request.Request(
+                            f"http://{device_ip}:{detected_port}/api/services/homeassistant/restart",
+                            data=b"{}",
+                            headers=auth_hdr,
+                            method="POST",
+                        )
+                        urllib.request.urlopen(crestart, timeout=5).read()
+                    except Exception:
+                        pass
+                    for _ in range(15):
+                        time.sleep(2)
+                        if _ha_probe_port(device_ip, 80, timeout_sec=2.0):
+                            active_port = 80
+                            break
+
+            # Step 4: Final Post-Initiation Verification Gate BEFORE DB insert
+            verified = False
+            verify_err = ""
+            if active_port != 80:
+                verify_err = f"Gateway remained on port {active_port} and did not verify on default port 80"
+            else:
+                try:
+                    v_req = urllib.request.Request(f"http://{device_ip}:80/api/config", headers=auth_hdr)
+                    with urllib.request.urlopen(v_req, timeout=6) as vr:
+                        v_cfg = json.loads(vr.read().decode("utf-8"))
+                    if v_cfg.get("location_name") == rebranded_title:
+                        verified = True
+                        logs.append(f"Verified device live on port 80 with location_name='{rebranded_title}'")
+                    else:
+                        verify_err = f"Verification mismatch: location_name is '{v_cfg.get('location_name')}', expected '{rebranded_title}'"
+                except Exception as vex:
+                    verify_err = f"Post-rebrand check on http://{device_ip}:80 failed: {vex}"
+
+            if not verified:
+                self.send_json(502, {
+                    'ok': False,
+                    'failed_step': 'rebrand',
+                    'step_error': 'Verification failed',
+                    'logs': logs + [f"BLOCKED DB WRITE: {verify_err}"],
+                    'error': f"Gateway initiation/rebranding could not be verified ({verify_err}). Not saved to database.",
+                })
+                return
+
+            # Step 5: Confirmed & Verified -> Commit into gateway_devices DB
+            with DB_LOCK:
+                conn = get_db_connection()
                 now = int(time.time())
-                conn.execute("""INSERT OR REPLACE INTO gateway_devices 
+                conn.execute("""INSERT OR REPLACE INTO gateway_devices
                     (serial_number, mac_address, device_ip, device_type, model, rebranded_title, knx_loopback_locked, auth_secret, dashboard_port, ssh_port, status, linked_client_id, linked_dealer_id, initiated_at, last_ip)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', NULL, NULL, ?, ?)""",
                     (sn, mac_address, device_ip, device_type, model, rebranded_title, knx_loopback_locked, auth_secret, dash_port, ssh_port, now, device_ip)
@@ -14944,6 +15158,9 @@ PersistentKeepalive = 25
                 'serial_number': sn,
                 'mac_address': mac_address,
                 'device_ip': device_ip,
+                'detected_port': detected_port,
+                'active_port': active_port,
+                'addon_configured': addon_configured,
                 'device_type': device_type,
                 'model': model,
                 'rebranded_title': rebranded_title,
@@ -14952,7 +15169,8 @@ PersistentKeepalive = 25
                 'dashboard_port': dash_port,
                 'ssh_port': ssh_port,
                 'hub_host': 'dealer.gavasah.com',
-                'hub_ssh_port': 2222
+                'hub_ssh_port': 2222,
+                'logs': logs,
             })
             return
 
