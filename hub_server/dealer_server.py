@@ -1018,7 +1018,7 @@ def init_sqlite_database():
                 conn.execute("UPDATE clients SET serial_number = ?, mac_address = ? WHERE client_id = ?", (sn, mac, cid))
                 conn.execute("""INSERT OR REPLACE INTO gateway_devices 
                     (serial_number, mac_address, device_ip, model, rebranded_title, knx_loopback_locked, auth_secret, dashboard_port, ssh_port, status, linked_client_id, linked_dealer_id, initiated_at, linked_at)
-                    VALUES (?, ?, ?, 'GAVASAH-GW-01', 'GAVASAH KNX IP Router', 1, ?, ?, ?, 'linked', ?, ?, ?, ?)""",
+                    VALUES (?, ?, ?, 'GAVASAH-KNX-IP-01', 'GAVASAH KNX IP Router', 1, ?, ?, ?, 'linked', ?, ?, ?, ?)""",
                     (sn, mac, '127.0.0.1', row['auth_secret'], row['dashboard_port'], row['ssh_port'], cid, row['dealer_id'], int(time.time()), int(time.time()))
                 )
             conn.commit()
@@ -5378,7 +5378,7 @@ HTML_PAGE = """<!DOCTYPE html>
                         <div>
                             <div class="section-title">⚡ Factory KNX-IP Gateway Initialization & Hardware Pool</div>
                             <div style="font-size: 13px; color: #94a3b8; margin-top: 4px;">
-                                Auto-localize and rebrand gateway as <b style="color: #00f0ff;">GAVASAH KNX IP Router (Model: GAVASAH-GW-01)</b>, lock KNX tunneling to internal loopback (<b style="color: #34d399;">127.0.0.1:3671</b>) for 100% offline autonomy, issue printable 12-char serial number, and pre-program cloud agent.
+                                Auto-localize and rebrand gateway as <b style="color: #00f0ff;">GAVASAH KNX IP Router (Model: GAVASAH-KNX-IP-01)</b>, lock KNX tunneling to internal loopback (<b style="color: #34d399;">127.0.0.1:3671</b>) for 100% offline autonomy, issue printable 12-char serial number, and pre-program cloud agent.
                             </div>
                         </div>
                         <div style="display: flex; gap: 10px;">
@@ -5424,7 +5424,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
                         <div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
                             <div style="font-size: 12px; color: #94a3b8; display: flex; align-items: center; gap: 8px;">
-                                <span style="color: #10b981;">✔</span> Rebrands to <b>GAVASAH-GW-01</b>
+                                <span style="color: #10b981;">✔</span> Rebrands to <b>GAVASAH-KNX-IP-01</b>
                                 <span style="color: #10b981; margin-left: 10px;">✔</span> Internal Loopback <b>127.0.0.1:3671</b>
                                 <span style="color: #10b981; margin-left: 10px;">✔</span> Random 12-Char Serial <b>XX:XX:XX:XX:XX:XX</b>
                             </div>
@@ -5448,7 +5448,7 @@ HTML_PAGE = """<!DOCTYPE html>
                                     <div class="step-status" style="color: #64748b; font-size: 10px; margin-top: 2px;">Pending...</div>
                                 </div>
                                 <div class="step-badge" id="knx-step-rebrand" style="padding: 10px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; font-size: 11px;">
-                                    <div style="font-weight: 700; color: #cbd5e1;">2. Rebrand GAVASAH-GW-01</div>
+                                    <div style="font-weight: 700; color: #cbd5e1;">2. Rebrand GAVASAH-KNX-IP-01</div>
                                     <div class="step-status" style="color: #64748b; font-size: 10px; margin-top: 2px;">Pending...</div>
                                 </div>
                                 <div class="step-badge" id="knx-step-knx" style="padding: 10px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; font-size: 11px;">
@@ -5476,7 +5476,7 @@ HTML_PAGE = """<!DOCTYPE html>
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
                             <div>
                                 <div style="font-size: 15px; font-weight: 700; color: #fff;">Manufactured KNX-IP Gateways Pool Registry</div>
-                                <div style="font-size: 12px; color: #94a3b8; margin-top: 2px;">Physical GAVASAH KNX-IP Routers (Model: GAVASAH-GW-01) initialized with offline internal loopback. Only Manufacturer can delete a device.</div>
+                                <div style="font-size: 12px; color: #94a3b8; margin-top: 2px;">Physical GAVASAH KNX-IP Routers (Model: GAVASAH-KNX-IP-01) initialized with offline internal loopback. Only Manufacturer can delete a device.</div>
                             </div>
                             <div class="search-box" style="max-width: 280px;">
                                 <input type="text" id="init-knx-pool-search" placeholder="Search Serial or MAC..." oninput="filterInitiatedPoolTable('knx_ip', this.value)">
@@ -5658,7 +5658,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
                                 <div>
                                     <div style="font-size: 6px; color: #64748b; font-weight: 700; letter-spacing: 0.3px;">DEVICE DESIGNATION & MODEL</div>
-                                    <div id="lbl-device-title" style="font-size: 8.5px; font-weight: 800; color: #fff; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">GAVASAH KNX IP Router (GAVASAH-GW-01)</div>
+                                    <div id="lbl-device-title" style="font-size: 8.5px; font-weight: 800; color: #fff; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">GAVASAH KNX IP Router (GAVASAH-KNX-IP-01)</div>
                                 </div>
 
                                 <div style="background: rgba(0, 240, 255, 0.06); border: 1px solid rgba(0, 240, 255, 0.25); border-radius: 4px; padding: 2px 4px; text-align: center;">
@@ -8197,7 +8197,7 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                 const isLinked = d.status === 'linked' && d.linked_client_id;
                 const dateStr = d.initiated_at ? new Date(d.initiated_at * 1000).toLocaleString() : 'N/A';
                 const isKnx = (d.device_type === 'knx_ip');
-                const modelStr = d.model || (isKnx ? 'GAVASAH-GW-01' : 'GAVASAH-GW');
+                const modelStr = d.model || (isKnx ? 'GAVASAH-KNX-IP-01' : 'GAVASAH-GW');
                 const titleStr = d.rebranded_title || (isKnx ? 'GAVASAH KNX IP Router' : 'GAVASAH Smart Gateway');
                 const tunnelBadge = isKnx 
                     ? `<span class="badge-role" style="background: rgba(16, 185, 129, 0.15); color: #34d399; border-color: rgba(16, 185, 129, 0.3); font-size: 11px;">🔒 127.0.0.1:3671</span>`
@@ -8409,7 +8409,7 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             };
 
             const prefix = isKnx ? 'knx' : 'std';
-            const defaultModel = isKnx ? 'GAVASAH-GW-01' : 'GAVASAH-GW';
+            const defaultModel = isKnx ? 'GAVASAH-KNX-IP-01' : 'GAVASAH-GW';
             const defaultTitle = isKnx ? 'GAVASAH KNX IP Router' : 'GAVASAH Smart Gateway';
 
             try {
@@ -14904,7 +14904,7 @@ PersistentKeepalive = 25
                 mac_address = raw_mac_in
             device_type = body.get('device_type', 'standard')
             if device_type == 'knx_ip':
-                model = body.get('model', 'GAVASAH-GW-01')
+                model = body.get('model', 'GAVASAH-KNX-IP-01')
                 rebranded_title = body.get('title', 'GAVASAH KNX IP Router')
                 knx_loopback_locked = 1
             else:
@@ -15213,7 +15213,7 @@ PersistentKeepalive = 25
                         assigned_serial_number = req_serial
                         cur_dev.execute("""INSERT OR REPLACE INTO gateway_devices 
                             (serial_number, mac_address, device_ip, model, rebranded_title, knx_loopback_locked, auth_secret, dashboard_port, ssh_port, status, linked_client_id, linked_dealer_id, initiated_at, linked_at)
-                            VALUES (?, ?, ?, 'GAVASAH-GW-01', 'GAVASAH KNX IP Router', 1, ?, ?, ?, 'linked', ?, ?, ?, ?)""",
+                            VALUES (?, ?, ?, 'GAVASAH-KNX-IP-01', 'GAVASAH KNX IP Router', 1, ?, ?, ?, 'linked', ?, ?, ?, ?)""",
                             (assigned_serial_number, assigned_mac_address, '127.0.0.1', auth_secret, dash_port, ssh_port, clean_id, assigned_dealer_id, int(time.time()), int(time.time()))
                         )
                         conn_dev.commit()
@@ -15221,7 +15221,7 @@ PersistentKeepalive = 25
                     assigned_serial_number = generate_serial_number()
                     cur_dev.execute("""INSERT OR REPLACE INTO gateway_devices 
                         (serial_number, mac_address, device_ip, model, rebranded_title, knx_loopback_locked, auth_secret, dashboard_port, ssh_port, status, linked_client_id, linked_dealer_id, initiated_at, linked_at)
-                        VALUES (?, ?, ?, 'GAVASAH-GW-01', 'GAVASAH KNX IP Router', 1, ?, ?, ?, 'linked', ?, ?, ?, ?)""",
+                        VALUES (?, ?, ?, 'GAVASAH-KNX-IP-01', 'GAVASAH KNX IP Router', 1, ?, ?, ?, 'linked', ?, ?, ?, ?)""",
                         (assigned_serial_number, assigned_mac_address, '127.0.0.1', auth_secret, dash_port, ssh_port, clean_id, assigned_dealer_id, int(time.time()), int(time.time()))
                     )
                     conn_dev.commit()
