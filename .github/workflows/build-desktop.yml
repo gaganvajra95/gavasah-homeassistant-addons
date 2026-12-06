@@ -61,7 +61,27 @@ jobs:
         run: python -m unittest discover -s desktop_app/tests -v
 
       - name: Build self-contained desktop binary
+        env:
+          WINDOWS_CSC_PFX_BASE64: ${{ secrets.WINDOWS_CSC_PFX_BASE64 }}
+          WINDOWS_CSC_PASSWORD: ${{ secrets.WINDOWS_CSC_PASSWORD }}
         run: python desktop_app/build.py
+
+      - name: Authenticode sign Windows binary via Azure Trusted Signing (if configured)
+        if: runner.os == 'Windows' && vars.AZURE_SIGNING_ENDPOINT != '' && vars.AZURE_SIGNING_ACCOUNT != '' && vars.AZURE_SIGNING_PROFILE != ''
+        uses: azure/trusted-signing-action@v0.5.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: desktop_app/dist
+          files-folder-filter: GavasahCommandCenter.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
 
       - name: Package final release archive
         run: ${{ matrix.archive_cmd }}

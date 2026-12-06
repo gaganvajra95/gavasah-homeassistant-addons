@@ -278,6 +278,24 @@ class DesktopRemoteLanTests(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_06_windows_publisher_version_info_and_signing_hook(self):
+        build_mod = load_module("desktop_build_v", os.path.join(DESK_DIR, "build.py"))
+        with tempfile.TemporaryDirectory() as td:
+            vf = build_mod.write_win_version_file(os.path.join(td, "ver.txt"))
+            with open(vf, "r", encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("GAVASAH Soft Tech Private Limited", txt)
+            self.assertIn("Gavasah Command Center", txt)
+            self.assertIn("GavasahCommandCenter.exe", txt)
+            if os.name == "nt":
+                from PyInstaller.utils.win32 import versioninfo
+                parsed = versioninfo.load_version_info_from_text_file(vf)
+                self.assertIsNotNone(parsed)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(build_mod.sign_windows_binary("nonexistent.exe", require=False))
+            with self.assertRaises(RuntimeError):
+                build_mod.sign_windows_binary("nonexistent.exe", require=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

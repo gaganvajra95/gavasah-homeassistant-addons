@@ -144,6 +144,106 @@ def ensure_icons():
     return png_path, ico_path
 
 
+APP_PUBLISHER = "GAVASAH Soft Tech Private Limited"
+APP_PRODUCT = "Gavasah Command Center"
+APP_DESCRIPTION = "Gavasah Cloud Hub & Remote LAN VPN Command Center"
+APP_VERSION_TUPLE = (1, 0, 0, 0)
+
+
+def write_win_version_file(out_path=None):
+    """Write PyInstaller Windows PE VSVersionInfo resource so CompanyName and ProductName are embedded."""
+    target = out_path or os.path.join(BUILD_DIR, "version_info.txt")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    v_str = ".".join(str(x) for x in APP_VERSION_TUPLE)
+    content = (
+        "VSVersionInfo(\n"
+        f"  ffi=FixedFileInfo(filevers={APP_VERSION_TUPLE}, prodvers={APP_VERSION_TUPLE}, "
+        "mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),\n"
+        "  kids=[\n"
+        "    StringFileInfo([\n"
+        "      StringTable(\n"
+        "        '040904B0',\n"
+        "        [\n"
+        f"          StringStruct('CompanyName', {APP_PUBLISHER!r}),\n"
+        f"          StringStruct('FileDescription', {APP_DESCRIPTION!r}),\n"
+        f"          StringStruct('FileVersion', {v_str!r}),\n"
+        "          StringStruct('InternalName', 'GavasahCommandCenter'),\n"
+        f"          StringStruct('LegalCopyright', 'Copyright (c) 2026 {APP_PUBLISHER}'),\n"
+        "          StringStruct('OriginalFilename', 'GavasahCommandCenter.exe'),\n"
+        f"          StringStruct('ProductName', {APP_PRODUCT!r}),\n"
+        f"          StringStruct('ProductVersion', {v_str!r}),\n"
+        "        ]\n"
+        "      )\n"
+        "    ]),\n"
+        "    VarFileInfo([VarStruct('Translation', [1033, 1200])])\n"
+        "  ]\n"
+        ")\n"
+    )
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(content)
+    return target
+
+
+def _find_signtool():
+    import glob, shutil
+    st = shutil.which("signtool.exe") or shutil.which("signtool")
+    if st:
+        return st
+    for pat in (
+        r"C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe",
+        r"C:\Program Files (x86)\Windows Kits\10\App Certification Kit\signtool.exe",
+    ):
+        hits = sorted(glob.glob(pat), reverse=True)
+        if hits:
+            return hits[0]
+    return None
+
+
+def sign_windows_binary(exe_path, require=False):
+    """Apply Authenticode signature when a trusted PFX certificate is configured via env vars."""
+    import base64, tempfile
+    pfx_path = os.environ.get("WINDOWS_CSC_PFX_PATH", "").strip()
+    pfx_b64 = os.environ.get("WINDOWS_CSC_PFX_BASE64", "").strip()
+    pfx_pass = os.environ.get("WINDOWS_CSC_PASSWORD", "")
+    ts_url = os.environ.get("WINDOWS_CSC_TIMESTAMP", "http://timestamp.digicert.com")
+    tmp_pfx = None
+
+    try:
+        if not pfx_path and pfx_b64:
+            fd, tmp_pfx = tempfile.mkstemp(suffix=".pfx")
+            os.close(fd)
+            with open(tmp_pfx, "wb") as f:
+                f.write(base64.b64decode(pfx_b64))
+            pfx_path = tmp_pfx
+
+        if not pfx_path or not os.path.isfile(pfx_path):
+            msg = "[!] No Authenticode PFX configured (WINDOWS_CSC_PFX_PATH / WINDOWS_CSC_PFX_BASE64); PE VersionInfo embedded, digital signature skipped."
+            if require:
+                raise RuntimeError(msg)
+            print(msg, flush=True)
+            return False
+
+        signtool = _find_signtool()
+        if signtool:
+            cmd = [signtool, "sign", "/fd", "SHA256", "/f", pfx_path, "/tr", ts_url, "/td", "SHA256", "/d", APP_PRODUCT]
+            if pfx_pass:
+                cmd.extend(["/p", pfx_pass])
+            cmd.append(exe_path)
+            subprocess.run(cmd, check=True)
+        else:
+            ps_script = (
+                f"$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{pfx_path}', '{pfx_pass}'); "
+                f"$res = Set-AuthenticodeSignature -FilePath '{exe_path}' -Certificate $cert -HashAlgorithm SHA256 -TimestampServer '{ts_url}'; "
+                "if ($res.Status -ne 'Valid' -and $res.Status -ne 'UnknownError') { throw $res.StatusMessage }"
+            )
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], check=True)
+        print(f"[OK] Authenticode-signed {exe_path}", flush=True)
+        return True
+    finally:
+        if tmp_pfx and os.path.isfile(tmp_pfx):
+            os.remove(tmp_pfx)
+
+
 def main():
     png_path, ico_path = ensure_icons()
     app_entry = os.path.join(HERE, "app.py")
@@ -183,7 +283,8 @@ def main():
             if os.path.isfile(bpath):
                 cmd.extend(["--add-binary", f"{bpath}{sep}vendor/{subplat}"])
     if sys.platform == "win32":
-        cmd.extend(["--onefile", "--icon", ico_path])
+        ver_file = write_win_version_file()
+        cmd.extend(["--onefile", "--icon", ico_path, "--version-file", ver_file])
     elif sys.platform == "darwin":
         cmd.extend(["--icon", png_path])
     else:
@@ -196,6 +297,9 @@ def main():
     else:
         print("Running:", " ".join(cmd), flush=True)
         subprocess.run(cmd, check=True)
+        if sys.platform == "win32":
+            exe_out = os.path.join(DIST_DIR, "GavasahCommandCenter.exe")
+            sign_windows_binary(exe_out, require="--require-sign" in sys.argv)
         print(f"[OK] Built self-contained desktop binary inside {DIST_DIR}")
 
 
