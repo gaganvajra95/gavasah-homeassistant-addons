@@ -5331,9 +5331,9 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
 
                 <div class="header-actions" style="display: flex; align-items: center; gap: 14px;">
-                    <button type="button" id="btn-desktop-software" class="btn-desktop-dl" onclick="openDesktopSoftwareModal()" title="Download Gavasah Desktop Command Center for Windows, macOS, or Linux">
+                    <button type="button" id="btn-desktop-software" class="btn-desktop-dl" onclick="openDesktopSoftwareModal()" title="Download Gavasah Desktop App for Windows, macOS, or Linux">
                         <span>💻</span>
-                        <span>Desktop Software</span>
+                        <span>Desktop App</span>
                     </button>
                     <!-- Top-Right Brand Badge & Logo (Visible for Dealer and Manufacturer) -->
                     <div id="header-brand-container" style="display: none; align-items: center; gap: 10px; padding: 5px 12px 5px 8px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 10px; backdrop-filter: blur(8px); box-shadow: 0 2px 8px rgba(0,0,0,0.3);">
@@ -7424,11 +7424,11 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
     </div>
 
-    <!-- Desktop Software Download Modal (All Logged Users: Manufacturer / Dealer / Integrator) -->
+    <!-- Desktop App Download Modal (All Logged Users: Manufacturer / Dealer / Integrator) -->
     <div class="modal" id="desktop-software-download-modal">
         <div class="modal-content" style="max-width: 620px; width: 100%; box-sizing: border-box;">
             <div class="modal-header">
-                <div style="font-size: 15px; font-weight: 700; color: #fff;">💻 Download Gavasah Desktop Command Center</div>
+                <div style="font-size: 15px; font-weight: 700; color: #fff;">💻 Download Gavasah Desktop App</div>
                 <div style="cursor: pointer; font-size: 20px; color: #94a3b8;" onclick="closeDesktopSoftwareModal()">&times;</div>
             </div>
             <div class="modal-body">
