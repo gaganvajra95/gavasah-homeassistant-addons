@@ -1,12 +1,80 @@
-"""Cross-platform PyInstaller packager for Gavasah Cloud Command Center."""
+"""Cross-platform PyInstaller & bundle packager for Gavasah Cloud Command Center."""
+import io
 import os
 import subprocess
 import sys
+import tarfile
+import zipfile
 from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(HERE, "dist")
 BUILD_DIR = os.path.join(HERE, "build")
+PORTABLE_FILES = ("app.py", "vpn_manager.py", "multicast_relay.py", "lan_bridge.py", "requirements.txt", "icon.png", "README.md")
+
+MAC_COMMAND_SH = """#!/bin/bash
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$DIR"
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Python 3 is required. Install with: brew install python"
+  exit 1
+fi
+if [ ! -d ".venv" ]; then
+  echo "[*] Creating virtual environment for Gavasah Command Center..."
+  python3 -m venv .venv
+  .venv/bin/python -m pip install --upgrade pip -q
+  .venv/bin/pip install -r requirements.txt -q
+fi
+if ! command -v wg-quick >/dev/null 2>&1; then
+  echo "[!] Notice: install WireGuard tools for Remote LAN VPN: brew install wireguard-tools"
+fi
+exec .venv/bin/python app.py
+"""
+
+LINUX_RUN_SH = """#!/usr/bin/env bash
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$DIR"
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Python 3 is required (sudo apt install python3 python3-venv)."
+  exit 1
+fi
+if [ ! -d ".venv" ]; then
+  echo "[*] Creating virtual environment for Gavasah Command Center..."
+  python3 -m venv --system-site-packages .venv
+  .venv/bin/python -m pip install --upgrade pip -q
+  .venv/bin/pip install -r requirements.txt PyGObject -q || .venv/bin/pip install -r requirements.txt -q
+fi
+exec .venv/bin/python app.py
+"""
+
+
+def build_portable_bundles(out_dir=DIST_DIR):
+    """Build ready-to-launch macOS (.zip) and Linux (.tar.gz) packages from desktop_app source."""
+    os.makedirs(out_dir, exist_ok=True)
+    ensure_icons()
+    mac_zip = os.path.join(out_dir, "GavasahCommandCenter-macOS.zip")
+    linux_tgz = os.path.join(out_dir, "GavasahCommandCenter-Linux.tar.gz")
+
+    root_folder = "GavasahCommandCenter"
+    with zipfile.ZipFile(mac_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname in PORTABLE_FILES:
+            zf.write(os.path.join(HERE, fname), f"{root_folder}/{fname}")
+        zi = zipfile.ZipInfo(f"{root_folder}/Gavasah Desktop.command")
+        zi.external_attr = 0o755 << 16
+        zf.writestr(zi, MAC_COMMAND_SH.encode("utf-8"))
+
+    with tarfile.open(linux_tgz, "w:gz") as tf:
+        for fname in PORTABLE_FILES:
+            tf.add(os.path.join(HERE, fname), arcname=f"{root_folder}/{fname}")
+        data = LINUX_RUN_SH.encode("utf-8")
+        ti = tarfile.TarInfo(name=f"{root_folder}/run-gavasah-desktop.sh")
+        ti.size = len(data)
+        ti.mode = 0o755
+        tf.addfile(ti, io.BytesIO(data))
+
+    return mac_zip, linux_tgz
 
 
 def ensure_icons():
@@ -63,9 +131,11 @@ def main():
         cmd.extend(["--onefile", "--icon", png_path])
 
     cmd.append(app_entry)
-    print("Running:", " ".join(cmd), flush=True)
-    subprocess.run(cmd, check=True)
-    print(f"[OK] Built desktop bundle inside {DIST_DIR}")
+    if "--bundles-only" not in sys.argv:
+        print("Running:", " ".join(cmd), flush=True)
+        subprocess.run(cmd, check=True)
+    mac_z, lin_t = build_portable_bundles(DIST_DIR)
+    print(f"[OK] Built desktop bundle inside {DIST_DIR} (+ {os.path.basename(mac_z)}, {os.path.basename(lin_t)})")
 
 
 if __name__ == "__main__":

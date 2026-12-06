@@ -205,6 +205,48 @@ class DesktopRemoteLanTests(unittest.TestCase):
                 # Disconnect cleans up
                 r_disc = _call("POST", "/api/desktop/vpn/disconnect", tech1, token="tok_t1")
                 self.assertTrue(r_disc["body"]["disconnected"])
+
+                # Desktop download releases & file streaming (available to all authenticated roles, 401 when unauth)
+                import tarfile
+                import zipfile
+                sys.path.insert(0, DESK_DIR)
+                import build as build_mod
+                dl_dir = os.path.join(tmpdir, "downloads")
+                os.makedirs(dl_dir, exist_ok=True)
+                ds.DOWNLOADS_DIR = dl_dir
+                mac_z, lin_t = build_mod.build_portable_bundles(dl_dir)
+                with zipfile.ZipFile(mac_z) as zf:
+                    names = set(zf.namelist())
+                    self.assertIn("GavasahCommandCenter/Gavasah Desktop.command", names)
+                    self.assertEqual((zf.getinfo("GavasahCommandCenter/Gavasah Desktop.command").external_attr >> 16) & 0o777, 0o755)
+                with tarfile.open(lin_t) as tf:
+                    ti = tf.getmember("GavasahCommandCenter/run-gavasah-desktop.sh")
+                    self.assertEqual(ti.mode & 0o777, 0o755)
+                with open(os.path.join(dl_dir, "GavasahCommandCenter.exe"), "wb") as wf:
+                    wf.write(b"MZ_TEST_EXE_BYTES")
+
+                r_unauth = _call("GET", "/api/desktop/releases", None)
+                self.assertEqual(r_unauth["code"], 401)
+                r_rel = _call("GET", "/api/desktop/releases", tech1)
+                self.assertEqual(r_rel["code"], 200)
+                self.assertTrue(r_rel["body"]["releases"]["windows"]["available"])
+                self.assertTrue(r_rel["body"]["releases"]["macos"]["available"])
+                self.assertTrue(r_rel["body"]["releases"]["linux"]["available"])
+
+                # Verify raw binary stream for integrator role via real do_GET
+                h_dl = ds.DealerPortalHandler.__new__(ds.DealerPortalHandler)
+                h_dl.path = "/api/desktop/download?os=windows"
+                h_dl.headers = {}
+                h_dl.get_authenticated_user = lambda: tech1
+                h_dl.send_response = lambda c: setattr(h_dl, "_status", c)
+                h_dl._hdrs = {}
+                h_dl.send_header = lambda k, v: h_dl._hdrs.update({k: v})
+                h_dl.end_headers = lambda: None
+                h_dl.wfile = io.BytesIO()
+                h_dl.do_GET()
+                self.assertEqual(h_dl._status, 200)
+                self.assertEqual(h_dl.wfile.getvalue(), b"MZ_TEST_EXE_BYTES")
+                self.assertIn("GavasahCommandCenter.exe", h_dl._hdrs.get("Content-Disposition", ""))
             finally:
                 for k, v in old_env.items():
                     if v is None:

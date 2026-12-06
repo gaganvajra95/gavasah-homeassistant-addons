@@ -35,7 +35,26 @@ os.makedirs(BASE_DIR, exist_ok=True)
 STATE_FILE = os.environ.get('STATE_FILE', os.path.join(BASE_DIR, 'clients_state.json'))
 AUTH_FILE = os.environ.get('AUTH_FILE', os.path.join(BASE_DIR, 'auth_state.json'))
 LOGS_DIR = os.environ.get('LOGS_DIR', os.path.join(BASE_DIR, 'logs'))
+DOWNLOADS_DIR = os.environ.get('DOWNLOADS_DIR', os.path.join(BASE_DIR, 'downloads'))
 DB_FILE = os.environ.get('DB_FILE', os.path.join(BASE_DIR, 'fleet.db'))
+
+DESKTOP_RELEASE_CATALOG = {
+    'windows': {
+        'filename': 'GavasahCommandCenter.exe',
+        'title': 'Windows (64-bit Standalone App)',
+        'subtitle': 'Single-file native executable (.exe) — double-click to launch, zero Python required.',
+    },
+    'macos': {
+        'filename': 'GavasahCommandCenter-macOS.zip',
+        'title': 'macOS (Apple Silicon & Intel)',
+        'subtitle': 'Double-click Gavasah Desktop.command inside the extracted folder (auto-prepares WireGuard & WebView).',
+    },
+    'linux': {
+        'filename': 'GavasahCommandCenter-Linux.tar.gz',
+        'title': 'Linux (Ubuntu / Debian / Fedora)',
+        'subtitle': 'Extract tarball and run ./run-gavasah-desktop.sh (auto-prepares virtual environment & launches UI).',
+    },
+}
 PORT = int(os.environ.get('PORT', 3000))
 WG_SERVER_PUBKEY = os.environ.get('WG_SERVER_PUBKEY', 'SpiDqVVfDrzrIlfmuDbffXVwQcWC2bb4J5TopI1q6Wk=')
 WG_ENDPOINT = os.environ.get('WG_ENDPOINT', 'dealer.gavasah.com:51820')
@@ -4679,6 +4698,30 @@ HTML_PAGE = """<!DOCTYPE html>
             background: rgba(16, 185, 129, 0.15);
             color: #34d399;
         }
+        body.is-desktop-app #btn-desktop-software {
+            display: none !important;
+        }
+        .btn-desktop-dl {
+            background: linear-gradient(135deg, rgba(0, 240, 255, 0.14), rgba(59, 130, 246, 0.18));
+            border: 1px solid rgba(0, 240, 255, 0.4);
+            color: #e0f2fe;
+            font-weight: 700;
+            padding: 7px 14px;
+            font-size: 12.5px;
+            border-radius: 10px;
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            cursor: pointer;
+            white-space: nowrap;
+            transition: all 0.2s ease;
+        }
+        .btn-desktop-dl:hover {
+            background: linear-gradient(135deg, rgba(0, 240, 255, 0.24), rgba(59, 130, 246, 0.3));
+            border-color: #00f0ff;
+            color: #fff;
+            box-shadow: 0 0 14px rgba(0, 240, 255, 0.25);
+        }
         .tech-badge {
             display: inline-flex;
             align-items: center;
@@ -5288,6 +5331,10 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
 
                 <div class="header-actions" style="display: flex; align-items: center; gap: 14px;">
+                    <button type="button" id="btn-desktop-software" class="btn-desktop-dl" onclick="openDesktopSoftwareModal()" title="Download Gavasah Desktop Command Center for Windows, macOS, or Linux">
+                        <span>💻</span>
+                        <span>Desktop Software</span>
+                    </button>
                     <!-- Top-Right Brand Badge & Logo (Visible for Dealer and Manufacturer) -->
                     <div id="header-brand-container" style="display: none; align-items: center; gap: 10px; padding: 5px 12px 5px 8px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 10px; backdrop-filter: blur(8px); box-shadow: 0 2px 8px rgba(0,0,0,0.3);">
                         <div id="header-brand-logo-wrap" style="height: 30px; max-width: 130px; display: flex; align-items: center; justify-content: center; overflow: hidden;"></div>
@@ -7377,6 +7424,30 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
     </div>
 
+    <!-- Desktop Software Download Modal (All Logged Users: Manufacturer / Dealer / Integrator) -->
+    <div class="modal" id="desktop-software-download-modal">
+        <div class="modal-content" style="max-width: 620px; width: 100%; box-sizing: border-box;">
+            <div class="modal-header">
+                <div style="font-size: 15px; font-weight: 700; color: #fff;">💻 Download Gavasah Desktop Command Center</div>
+                <div style="cursor: pointer; font-size: 20px; color: #94a3b8;" onclick="closeDesktopSoftwareModal()">&times;</div>
+            </div>
+            <div class="modal-body">
+                <div style="margin-bottom: 14px; font-size: 12.5px; color: #94a3b8; line-height: 1.5;">
+                    Full Manufacturer, Dealer &amp; Integrator dashboard plus <b>one-click Remote LAN VPN</b> (with Full L3 Virtual NAT + UDP discovery relay) so local proprietary tools can program remote client hardware over the cloud.
+                </div>
+                <div id="desktop-releases-list" style="display: flex; flex-direction: column; gap: 10px;">
+                    <div style="text-align: center; color: #64748b; padding: 18px;">Checking available desktop builds...</div>
+                </div>
+                <div style="margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(148, 163, 184, 0.2); font-size: 11px; color: #94a3b8;">
+                    <b>Tip:</b> Remote LAN tunnels require WireGuard (`WireGuard for Windows` on Windows, `brew install wireguard-tools` on macOS, or `wireguard-tools` on Linux). The desktop app checks this automatically when you click <b>Connect</b>.
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn-sm" onclick="closeDesktopSoftwareModal()">Close</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Toast Notifications Container -->
     <div id="toast-box"></div>
 
@@ -9239,6 +9310,97 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
 
         function isPrivateLanIp(ip) {
             return /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(String(ip || '').trim());
+        }
+
+        function detectClientOsKey() {
+            const p = (navigator.platform || navigator.userAgent || '').toLowerCase();
+            if (p.includes('win')) return 'windows';
+            if (p.includes('mac') || p.includes('darwin')) return 'macos';
+            return 'linux';
+        }
+
+        function formatByteSize(bytes) {
+            const b = Number(bytes || 0);
+            if (!b) return '—';
+            if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+            if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+            return b + ' B';
+        }
+
+        async function openDesktopSoftwareModal() {
+            const modal = document.getElementById('desktop-software-download-modal');
+            const box = document.getElementById('desktop-releases-list');
+            if (modal) modal.classList.add('active');
+            if (!box) return;
+            box.innerHTML = '<div style="text-align: center; color: #64748b; padding: 18px;">Loading installer packages...</div>';
+            try {
+                const res = await apiFetch('/api/desktop/releases?t=' + Date.now());
+                const data = await res.json();
+                if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to load desktop releases');
+                const myOs = detectClientOsKey();
+                const icons = { windows: '🪟', macos: '🍎', linux: '🐧' };
+                const order = ['windows', 'macos', 'linux'].sort((a, b) => (a === myOs ? -1 : b === myOs ? 1 : 0));
+                box.innerHTML = order.map(k => {
+                    const rel = (data.releases || {})[k] || {};
+                    const isMine = (k === myOs);
+                    const avail = Boolean(rel.available);
+                    return `
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px 14px; border-radius:10px; background:${isMine ? 'rgba(0, 240, 255, 0.08)' : 'rgba(255,255,255,0.03)'}; border:1px solid ${isMine ? 'rgba(0, 240, 255, 0.4)' : 'rgba(255,255,255,0.1)'}; flex-wrap:wrap;">
+                            <div style="flex:1; min-width:240px;">
+                                <div style="display:flex; align-items:center; gap:8px; font-size:13px; font-weight:700; color:#fff;">
+                                    <span>${icons[k] || '💻'}</span>
+                                    <span>${escapeHtml(rel.title || k)}</span>
+                                    ${isMine ? '<span style="font-size:10px; padding:2px 7px; border-radius:999px; background:rgba(0,240,255,0.16); color:#00f0ff; border:1px solid rgba(0,240,255,0.35);">Your OS</span>' : ''}
+                                </div>
+                                <div style="font-size:11px; color:#94a3b8; margin-top:4px;">${escapeHtml(rel.subtitle || '')}</div>
+                                <div style="font-size:10.5px; color:#64748b; margin-top:4px; font-family:monospace;">
+                                    ${avail ? `${escapeHtml(rel.filename)} • ${formatByteSize(rel.size_bytes)}${rel.sha256_short ? ' • sha256:' + escapeHtml(rel.sha256_short) : ''}` : 'Package not uploaded on hub yet'}
+                                </div>
+                            </div>
+                            <div>
+                                ${avail ? `<button type="button" class="btn-action" style="background:${isMine ? 'linear-gradient(135deg, #00f0ff, #3b82f6)' : 'rgba(56, 189, 248, 0.16)'}; color:${isMine ? '#000' : '#38bdf8'}; border:1px solid rgba(56, 189, 248, 0.4); font-weight:700; padding:8px 14px;" onclick="downloadDesktopSoftware('${k}', this)">⬇ Download</button>`
+                                : `<span style="font-size:11px; color:#64748b;">Unavailable</span>`}
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+            } catch (err) {
+                box.innerHTML = `<div style="color:#f87171; padding:12px;">Error: ${escapeHtml(err.message)}</div>`;
+            }
+        }
+
+        function closeDesktopSoftwareModal() {
+            const modal = document.getElementById('desktop-software-download-modal');
+            if (modal) modal.classList.remove('active');
+        }
+
+        async function downloadDesktopSoftware(osKey, btnEl) {
+            const prevTxt = btnEl ? btnEl.textContent : '';
+            if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Downloading...'; }
+            try {
+                const res = await apiFetch('/api/desktop/download?os=' + encodeURIComponent(osKey));
+                if (!res.ok) {
+                    const errJ = await res.json().catch(() => ({}));
+                    throw new Error(errJ.error || `Download failed (${res.status})`);
+                }
+                const disp = res.headers.get('Content-Disposition') || '';
+                const m = disp.match(/filename="?([^"]+)"?/i);
+                const fname = m ? m[1] : (`GavasahCommandCenter-${osKey}`);
+                const blob = await res.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fname;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 10000);
+                showToast(`Downloaded ${fname}`, 'success');
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                if (btnEl) { btnEl.disabled = false; btnEl.textContent = prevTxt; }
+            }
         }
 
         let desktopVpnClients = [];
@@ -14227,6 +14389,68 @@ class DealerPortalHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.wfile.write(content)
+            return
+
+        elif parsed.path == '/api/desktop/releases':
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {'error': 'Authentication required'})
+                return
+            releases = {}
+            for os_key, meta in DESKTOP_RELEASE_CATALOG.items():
+                fpath = os.path.join(DOWNLOADS_DIR, meta['filename'])
+                entry = dict(meta)
+                if os.path.isfile(fpath):
+                    entry['available'] = True
+                    entry['size_bytes'] = os.path.getsize(fpath)
+                    try:
+                        h = hashlib.sha256()
+                        with open(fpath, 'rb') as rf:
+                            for chunk in iter(lambda: rf.read(65536), b''):
+                                h.update(chunk)
+                        entry['sha256_short'] = h.hexdigest()[:12]
+                    except Exception:
+                        entry['sha256_short'] = ''
+                else:
+                    entry['available'] = False
+                    entry['size_bytes'] = 0
+                releases[os_key] = entry
+            self.send_json(200, {'ok': True, 'releases': releases})
+            return
+
+        elif parsed.path == '/api/desktop/download':
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {'error': 'Authentication required'})
+                return
+            qs = parse_qs(parsed.query)
+            os_key = (qs.get('os', ['windows'])[0]).strip().lower()
+            meta = DESKTOP_RELEASE_CATALOG.get(os_key)
+            if not meta:
+                self.send_json(400, {'error': f'Unknown platform: {os_key}'})
+                return
+            fpath = os.path.join(DOWNLOADS_DIR, meta['filename'])
+            if not os.path.isfile(fpath):
+                self.send_json(404, {'error': f"Desktop package for '{os_key}' is not available on server yet"})
+                return
+            fsize = os.path.getsize(fpath)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Disposition', f'attachment; filename="{meta["filename"]}"')
+            self.send_header('Content-Length', str(fsize))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+            try:
+                with open(fpath, 'rb') as df:
+                    while True:
+                        buf = df.read(65536)
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
             return
 
         elif parsed.path == '/api/desktop/vpn/clients':
