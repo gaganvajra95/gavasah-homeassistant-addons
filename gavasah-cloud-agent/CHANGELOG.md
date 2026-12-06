@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.12] - 2026-12-06
+### Added
+- Remote LAN **1:1 NAT** (`NETMAP` `10.99.<slot>.0/24` ↔ local LAN + `MASQUERADE`) and `lan_relay.py` WireGuard-authenticated UDP multicast/broadcast LAN discovery relay (`KNX`, `mDNS`, `SSDP`, `BACnet`, `Art-Net`) for the **Gavasah Desktop Command Center**.
+
 ## [1.5.11] - 2026-12-06
 ### Fixed
 - Supported dual-interface (LAN + Wi-Fi) devices (such as Apple TV, smart TVs, and AVRs) in **Auto IP Address** (`auto_ip_manager.py`): when a device switches interfaces at a reachable IP while HA reports `loaded`, records the active interface MAC as an alternate MAC so it reports `online` and tracks future DHCP IP changes across both LAN and Wi-Fi interfaces.

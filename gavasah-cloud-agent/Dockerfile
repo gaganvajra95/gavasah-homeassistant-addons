@@ -18,12 +18,13 @@ RUN apk add --no-cache \
     net-tools \
     ca-certificates \
     wireguard-tools \
+    iptables \
     openresolv
 
 # Copy rootfs files
 COPY rootfs /
 
 # Set executable permissions
-RUN chmod +x /usr/bin/entrypoint.sh /usr/bin/heartbeat.py /usr/bin/ingress_ui.py /usr/bin/auto_ip_manager.py
+RUN chmod +x /usr/bin/entrypoint.sh /usr/bin/heartbeat.py /usr/bin/ingress_ui.py /usr/bin/auto_ip_manager.py /usr/bin/lan_relay.py
 
 ENTRYPOINT ["/usr/bin/entrypoint.sh"]

@@ -81,12 +81,37 @@ def generate_wg_keypair():
         pub = base64.b64encode(hashlib.sha256(priv.encode()).digest()).decode()
         return priv, pub
 
-def sync_wireguard_peer(pubkey, ip):
+def virtual_subnet_for_slot(slot):
+    """Map unique integer vpn_slot (>=1) to conflict-free /24 virtual LAN (10.99.<slot>.0/24)."""
+    if not slot or int(slot) < 1:
+        return None
+    s = int(slot)
+    if s <= 250:
+        return f"10.99.{s}.0/24"
+    hi = 100 + ((s - 251) // 250)
+    lo = 1 + ((s - 251) % 250)
+    return f"10.{hi}.{lo}.0/24"
+
+
+def sync_wireguard_peer(pubkey, ip, virtual_subnet=None, direct_cidrs=None):
     if not pubkey or not ip or os.name == 'nt' or os.environ.get('MOCK_WG') == '1':
         return True
     try:
-        cmd = ['wg', 'set', WG_INTERFACE, 'peer', pubkey, 'allowed-ips', f"{ip}/32", 'persistent-keepalive', '25']
+        allowed = [f"{ip}/32"]
+        if virtual_subnet:
+            allowed.append(virtual_subnet)
+        for cidr in (direct_cidrs or []):
+            c_clean = str(cidr).strip()
+            if c_clean and c_clean not in allowed:
+                allowed.append(c_clean)
+        cmd = ['wg', 'set', WG_INTERFACE, 'peer', pubkey, 'allowed-ips', ','.join(allowed), 'persistent-keepalive', '25']
         subprocess.run(cmd, check=True, timeout=5)
+        if virtual_subnet:
+            subprocess.run(['ip', 'route', 'replace', virtual_subnet, 'dev', WG_INTERFACE], capture_output=True, timeout=5)
+        for cidr in (direct_cidrs or []):
+            c_clean = str(cidr).strip()
+            if c_clean:
+                subprocess.run(['ip', 'route', 'replace', c_clean, 'dev', WG_INTERFACE], capture_output=True, timeout=5)
         return True
     except Exception as e:
         print(f"[!] Warning syncing WireGuard peer {pubkey} ({ip}): {e}")
@@ -102,6 +127,132 @@ def remove_wireguard_peer(pubkey):
     except Exception as e:
         print(f"[!] Warning removing WireGuard peer {pubkey}: {e}")
         return False
+
+DESKTOP_VPN_SESSIONS = {}
+DESKTOP_VPN_LOCK = threading.Lock()
+
+
+def allocate_next_vpn_slot(conn=None):
+    close_after = False
+    if conn is None:
+        conn = get_db_connection()
+        close_after = True
+    try:
+        rows = conn.execute("SELECT vpn_slot FROM clients WHERE vpn_slot IS NOT NULL").fetchall()
+        used = {int(r['vpn_slot']) for r in rows if r['vpn_slot']}
+        slot = 1
+        while slot in used:
+            slot += 1
+        return slot
+    finally:
+        if close_after:
+            conn.close()
+
+
+def _rebuild_desktop_vpn_firewall():
+    """Enforce strict per-session WireGuard tenant isolation in GAVASAH_DESK_FWD."""
+    if os.name == 'nt' or os.environ.get('MOCK_NAT') == '1':
+        return
+    try:
+        subprocess.run(['iptables', '-N', 'GAVASAH_DESK_FWD'], capture_output=True, timeout=4)
+        subprocess.run(['iptables', '-F', 'GAVASAH_DESK_FWD'], capture_output=True, timeout=4)
+        if subprocess.run(['iptables', '-C', 'FORWARD', '-j', 'GAVASAH_DESK_FWD'], capture_output=True, timeout=4).returncode != 0:
+            subprocess.run(['iptables', '-I', 'FORWARD', '1', '-j', 'GAVASAH_DESK_FWD'], capture_output=True, timeout=4)
+        for sess in list(DESKTOP_VPN_SESSIONS.values()):
+            dip = sess['desktop_wg_ip']
+            gip = sess['gateway_wg_ip']
+            targets = [f"{gip}/32"]
+            if sess.get('virtual_subnet'):
+                targets.append(sess['virtual_subnet'])
+            for dc in sess.get('direct_cidrs') or []:
+                targets.append(dc)
+            for tgt in targets:
+                subprocess.run(['iptables', '-A', 'GAVASAH_DESK_FWD', '-s', f"{dip}/32", '-d', tgt, '-j', 'ACCEPT'], capture_output=True, timeout=4)
+                subprocess.run(['iptables', '-A', 'GAVASAH_DESK_FWD', '-s', tgt, '-d', f"{dip}/32", '-j', 'ACCEPT'], capture_output=True, timeout=4)
+            # Block desktop peer from talking to any unauthorized peer/client
+            subprocess.run(['iptables', '-A', 'GAVASAH_DESK_FWD', '-s', f"{dip}/32", '-j', 'DROP'], capture_output=True, timeout=4)
+            subprocess.run(['iptables', '-A', 'GAVASAH_DESK_FWD', '-d', f"{dip}/32", '-j', 'DROP'], capture_output=True, timeout=4)
+    except Exception as ex:
+        print(f"[!] Desktop VPN firewall sync notice: {ex}")
+
+
+def _cleanup_desktop_vpn_session(session_key, c_data=None):
+    """Tear down a single integrator desktop VPN peer and restore baseline client routes."""
+    with DESKTOP_VPN_LOCK:
+        sess = DESKTOP_VPN_SESSIONS.pop(session_key, None)
+        if not sess:
+            return None
+        remove_wireguard_peer(sess['desktop_pubkey'])
+        if os.name != 'nt' and os.environ.get('MOCK_WG') != '1':
+            for dc in sess.get('direct_cidrs') or []:
+                # Only remove direct route if no other session holds it
+                still_used = any(dc in (s.get('direct_cidrs') or []) for s in DESKTOP_VPN_SESSIONS.values())
+                if not still_used:
+                    subprocess.run(['ip', 'route', 'del', dc, 'dev', WG_INTERFACE], capture_output=True, timeout=4)
+            cid = sess.get('client_id')
+            clients_map = c_data if c_data is not None else load_clients_state()
+            c_obj = clients_map.get(cid)
+            if c_obj and c_obj.get('wg_pubkey') and c_obj.get('wg_ip'):
+                remaining_direct = []
+                for s in DESKTOP_VPN_SESSIONS.values():
+                    if s.get('client_id') == cid:
+                        remaining_direct.extend(s.get('direct_cidrs') or [])
+                vsub = virtual_subnet_for_slot(c_obj.get('vpn_slot'))
+                sync_wireguard_peer(c_obj['wg_pubkey'], c_obj['wg_ip'], virtual_subnet=vsub, direct_cidrs=remaining_direct)
+        _rebuild_desktop_vpn_firewall()
+        return sess
+
+
+def _derive_lan_subnet(client):
+    net = client.get('network') or {}
+    lip = str(net.get('local_ipv4') or net.get('ip') or '').strip()
+    m = re.match(r'^(\d+\.\d+\.\d+)\.\d+$', lip)
+    if m:
+        return f"{m.group(1)}.0/24", lip
+    kip = str(client.get('knx_ip') or '').strip()
+    m2 = re.match(r'^(\d+\.\d+\.\d+)\.\d+$', kip)
+    if m2 and not kip.startswith('127.'):
+        return f"{m2.group(1)}.0/24", lip
+    return '', lip
+
+
+def _build_client_device_map(client, virtual_subnet=None):
+    devices = []
+    v_prefix = '.'.join(virtual_subnet.split('.')[:3]) if virtual_subnet and '.' in virtual_subnet else ''
+    net = client.get('network') or {}
+    ha_ip = str(net.get('local_ipv4') or net.get('ip') or '').strip()
+    if ha_ip and '.' in ha_ip and not ha_ip.startswith('127.'):
+        devices.append({
+            'name': 'Gavasah Gateway (Home Assistant)',
+            'domain': 'gateway',
+            'real_ip': ha_ip,
+            'virtual_ip': f"{v_prefix}.{ha_ip.split('.')[-1]}" if v_prefix else ha_ip,
+            'status': 'online',
+        })
+    kip = str(client.get('knx_ip') or '').strip()
+    if kip and '.' in kip and not kip.startswith('127.'):
+        devices.append({
+            'name': 'KNXnet/IP Gateway',
+            'domain': 'knx',
+            'real_ip': kip,
+            'virtual_ip': f"{v_prefix}.{kip.split('.')[-1]}" if v_prefix else kip,
+            'status': 'online',
+        })
+    sys_d = client.get('system') or {}
+    aip = (sys_d.get('auto_ip_status') or {}).get('devices') or []
+    seen_ips = {d['real_ip'] for d in devices}
+    for dev in aip:
+        rip = str(dev.get('live_ip') or dev.get('registered_ip') or '').strip()
+        if rip and '.' in rip and not rip.startswith('127.') and rip not in seen_ips:
+            seen_ips.add(rip)
+            devices.append({
+                'name': dev.get('title') or dev.get('domain') or 'LAN Device',
+                'domain': dev.get('domain') or '',
+                'real_ip': rip,
+                'virtual_ip': f"{v_prefix}.{rip.split('.')[-1]}" if v_prefix else rip,
+                'status': dev.get('status') or 'unknown',
+            })
+    return devices
 
 def allocate_next_wg_ip():
     with DB_LOCK:
@@ -862,7 +1013,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._cors_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
         self.end_headers()
+        self.close_connection = True
         self.wfile.write(data)
 
     def do_OPTIONS(self):
@@ -877,13 +1030,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._reply(404, {{"error": "Not found"}})
 
     def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0") or 0)
+        raw_body = self.rfile.read(ln) if ln > 0 else b"{{}}"
         orig = (self.headers.get("Origin") or "").strip()
         if orig and orig not in ALLOWED_ORIGINS:
             self._reply(403, {{"ok": False, "error": f"Origin not allowed: {{orig}}"}})
             return
         if self.path == "/initiate":
-            ln = int(self.headers.get("Content-Length", "0") or 0)
-            body = json.loads(self.rfile.read(ln).decode("utf-8") or "{{}}")
+            body = json.loads(raw_body.decode("utf-8") or "{{}}")
             code, res = execute_lan_initiation(body)
             self._reply(code, res)
             return
@@ -1544,6 +1698,11 @@ def init_sqlite_database():
         if 'branding_json' not in o_cols:
             conn.execute("ALTER TABLE owner ADD COLUMN branding_json TEXT")
 
+        # Ensure unique vpn_slot exists on clients for 1:1 NAT virtual subnet routing (10.99.<slot>.0/24)
+        if 'vpn_slot' not in cols:
+            conn.execute("ALTER TABLE clients ADD COLUMN vpn_slot INTEGER")
+            conn.commit()
+
         # Auto-correct and sync physical MAC addresses from network_json telemetry for existing clients
         try:
             cur.execute("SELECT client_id, network_json FROM clients WHERE network_json IS NOT NULL")
@@ -1624,6 +1783,24 @@ def init_sqlite_database():
                 sync_wireguard_peer(pub, assigned_ip)
                 print(f"[OK] Migrated '{cid}' -> IP: {assigned_ip}, PubKey: {pub[:14]}...")
             conn.commit()
+
+        # Assign unique vpn_slot (10.99.<slot>.0/24) to all clients and sync WireGuard peer virtual routes
+        cur.execute("SELECT client_id, wg_ip, wg_pubkey, vpn_slot FROM clients ORDER BY rowid ASC")
+        slot_rows = cur.fetchall()
+        used_slots = {int(r['vpn_slot']) for r in slot_rows if r['vpn_slot']}
+        next_slot = 1
+        for srow in slot_rows:
+            cid_s = srow['client_id']
+            v_slot = srow['vpn_slot']
+            if not v_slot:
+                while next_slot in used_slots:
+                    next_slot += 1
+                v_slot = next_slot
+                used_slots.add(v_slot)
+                conn.execute("UPDATE clients SET vpn_slot = ? WHERE client_id = ?", (v_slot, cid_s))
+            if srow['wg_pubkey'] and srow['wg_ip']:
+                sync_wireguard_peer(srow['wg_pubkey'], srow['wg_ip'], virtual_subnet=virtual_subnet_for_slot(v_slot))
+        conn.commit()
 
 
         # Migration logic if database is newly initialized
@@ -1892,6 +2069,7 @@ def load_clients_state():
             except: c['unmonitored_integrations'] = []
             c['serial_number'] = c.get('serial_number') or ''
             c['mac_address'] = c.get('mac_address') or ''
+            c['vpn_slot'] = int(c['vpn_slot']) if c.get('vpn_slot') else None
             res[c['client_id']] = c
         conn.close()
         return res
@@ -1946,8 +2124,8 @@ def save_clients_state(data):
                         approval_status, rejection_reason,
                         knx_remote_enabled,
                         call_alert_enabled, msg_alert_enabled, call_window_start, call_window_end, unmonitored_integrations,
-                        serial_number, mac_address
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        serial_number, mac_address, vpn_slot
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (c.get('client_id', cid), c.get('name', cid), c.get('dealer_id', 'owner_master'), c.get('dealer_name', 'Master Manufacturer (Direct)'),
                          c.get('integrator_id'), c.get('integrator_name', 'Direct Dealer Supervision'), c.get('domain', f"{cid}.gavasah.com"),
                          c.get('auth_secret', ''), int(c.get('dashboard_port', d_port)), int(c.get('ssh_port', s_port)),
@@ -1970,7 +2148,7 @@ def save_clients_state(data):
                          1 if c.get('msg_alert_enabled', 1) in [1, True, '1'] else 0,
                          str(c.get('call_window_start') or '10:00'),
                          str(c.get('call_window_end') or '18:00'), unmon_json,
-                         c.get('serial_number') or '', c.get('mac_address') or '')
+                         c.get('serial_number') or '', c.get('mac_address') or '', c.get('vpn_slot'))
                     )
             conn.close()
             return True
@@ -4468,6 +4646,39 @@ HTML_PAGE = """<!DOCTYPE html>
             color: #bfdbfe;
             border-color: rgba(96, 165, 250, 0.7);
         }
+        /* Gavasah Desktop Top Remote-LAN Tunnel Bar */
+        .desktop-vpn-bar {
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            padding: 8px 24px;
+            background: linear-gradient(90deg, rgba(15, 23, 42, 0.96), rgba(9, 14, 28, 0.98));
+            border-bottom: 1px solid rgba(0, 240, 255, 0.22);
+            font-size: 12px;
+            z-index: 95;
+        }
+        body.is-desktop-app .desktop-vpn-bar {
+            display: flex;
+        }
+        .desktop-vpn-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-weight: 700;
+            font-size: 11px;
+            border: 1px solid rgba(148, 163, 184, 0.3);
+            background: rgba(148, 163, 184, 0.12);
+            color: #cbd5e1;
+        }
+        .desktop-vpn-pill.connected {
+            border-color: rgba(16, 185, 129, 0.45);
+            background: rgba(16, 185, 129, 0.15);
+            color: #34d399;
+        }
         .tech-badge {
             display: inline-flex;
             align-items: center;
@@ -5047,6 +5258,19 @@ HTML_PAGE = """<!DOCTYPE html>
 
         <!-- Main Content Area -->
         <div class="main-wrapper">
+            <!-- Persistent Remote LAN Tunnel Bar (Shown automatically in Gavasah Desktop App) -->
+            <div class="desktop-vpn-bar" id="desktop-vpn-bar">
+                <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                    <span class="desktop-vpn-pill" id="desktop-vpn-status-pill">⚪ Remote LAN: Disconnected</span>
+                    <select id="desktop-vpn-site-select" class="form-input" style="width: 240px; padding: 5px 10px; font-size: 12px; height: 30px; background: rgba(15, 23, 42, 0.9);"></select>
+                    <button type="button" id="desktop-vpn-connect-btn" class="btn-action" style="padding: 5px 12px; font-size: 11.5px; background: linear-gradient(135deg, #00f0ff, #3b82f6); color: #000; font-weight: 700;" onclick="openDesktopVpnModal()">🔌 Connect Remote LAN</button>
+                    <button type="button" id="desktop-vpn-disconnect-btn" class="btn-action" style="display: none; padding: 5px 12px; font-size: 11.5px; background: rgba(239, 68, 68, 0.18); border: 1px solid rgba(239, 68, 68, 0.45); color: #f87171; font-weight: 700;" onclick="disconnectDesktopVpn()">⏹ Disconnect LAN</button>
+                </div>
+                <div style="display: flex; align-items: center; gap: 12px; font-size: 11px; color: #94a3b8;">
+                    <span id="desktop-vpn-route-summary" style="font-family: 'JetBrains Mono', monospace; color: #38bdf8;"></span>
+                    <span id="desktop-bridge-pill" style="color: #10b981; font-weight: 600;">⚡ Local LAN Bridge: Built-in</span>
+                </div>
+            </div>
             <!-- Top Header -->
             <div class="header">
                 <div class="header-left">
@@ -7092,6 +7316,67 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
     </div>
 
+    <!-- Gavasah Desktop Remote LAN Connection Mode Modal -->
+    <div class="modal" id="desktop-vpn-modal">
+        <div class="modal-content" style="max-width: 600px; width: 100%; box-sizing: border-box;">
+            <div class="modal-header">
+                <div style="font-size: 15px; font-weight: 700; color: #fff;">🔌 Connect Laptop to Remote Client LAN</div>
+                <div style="cursor: pointer; font-size: 20px; color: #94a3b8;" onclick="closeDesktopVpnModal()">&times;</div>
+            </div>
+            <div class="modal-body" style="max-height: 78vh; overflow-y: auto;">
+                <input type="hidden" id="desk-modal-client-id">
+                <div style="margin-bottom: 14px; padding: 10px 12px; border-radius: 8px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(56, 189, 248, 0.2);">
+                    <div style="font-size: 13px; font-weight: 700; color: #fff;" id="desk-modal-site-title">Select Client Site</div>
+                    <div style="font-size: 11.5px; color: #94a3b8; margin-top: 3px;" id="desk-modal-subnet-info">Virtual 1:1 NAT vs Direct LAN Subnet</div>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label">SELECT REMOTE LAN CONNECTION MODE</label>
+                    <div style="display: flex; flex-direction: column; gap: 8px;">
+                        <label style="display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 8px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.35); cursor: pointer;">
+                            <input type="radio" name="desk-vpn-mode" value="full_l3" checked onchange="onDesktopModeChange()" style="margin-top: 3px;">
+                            <div>
+                                <div style="font-size: 12.5px; font-weight: 700; color: #34d399;">Full Layer-3 Virtual NAT + UDP Multicast/Broadcast Relay (Default)</div>
+                                <div style="font-size: 11px; color: #94a3b8;">Zero same-subnet conflicts (maps site LAN to <code>10.99.&lt;slot&gt;.x</code>) + relays KNX/mDNS/SSDP/BACnet LAN discovery for proprietary tools.</div>
+                            </div>
+                        </label>
+                        <label style="display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.1); cursor: pointer;">
+                            <input type="radio" name="desk-vpn-mode" value="nat_1to1" onchange="onDesktopModeChange()" style="margin-top: 3px;">
+                            <div>
+                                <div style="font-size: 12.5px; font-weight: 700; color: #f1f5f9;">1:1 NAT Virtual Subnet Only (10.99.&lt;slot&gt;.x)</div>
+                                <div style="font-size: 11px; color: #94a3b8;">Conflict-free Layer-3 routing for direct-IP software without UDP multicast/broadcast forwarding.</div>
+                            </div>
+                        </label>
+                        <label style="display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.1); cursor: pointer;">
+                            <input type="radio" name="desk-vpn-mode" value="direct_lan" onchange="onDesktopModeChange()" style="margin-top: 3px;">
+                            <div>
+                                <div style="font-size: 12.5px; font-weight: 700; color: #f1f5f9;">Direct LAN Subnet / Specific /32 Device IP Routing</div>
+                                <div style="font-size: 11px; color: #94a3b8;">Routes real remote LAN IPs directly when your laptop Wi-Fi does not overlap with the client's subnet.</div>
+                            </div>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="form-group" id="desk-direct-ips-wrap" style="display: none;">
+                    <label class="form-label">SPECIFIC /32 DEVICE IPS (OPTIONAL — LEAVE BLANK FOR FULL REMOTE SUBNET)</label>
+                    <input type="text" id="desk-direct-ips-input" class="form-input" placeholder="e.g. 192.168.1.30, 192.168.1.50 (optional)" style="font-family: 'JetBrains Mono', monospace;">
+                </div>
+
+                <div style="margin-top: 10px;">
+                    <div style="font-size: 11px; font-weight: 700; color: #94a3b8; margin-bottom: 6px; letter-spacing: 0.4px;">SITE DEVICE IP MAPPING PREVIEW</div>
+                    <div id="desk-device-map-list" style="max-height: 150px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 8px; font-size: 11px; font-family: 'JetBrains Mono', monospace; background: #090d16;"></div>
+                </div>
+
+                <div id="desk-wg-prereq-warn" style="display: none; margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.4); color: #fbbf24; font-size: 11.5px;"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn-sm" onclick="closeDesktopVpnModal()">Cancel</button>
+                <button type="button" id="desk-modal-install-wg-btn" class="btn-action" style="display: none; background: rgba(245, 158, 11, 0.2); border: 1px solid rgba(245, 158, 11, 0.45); color: #fbbf24;" onclick="installDesktopWireGuard()">⬇ Install WireGuard Driver</button>
+                <button type="button" id="desk-modal-connect-confirm" class="btn-action" style="background: linear-gradient(135deg, #10b981, #059669); color: #fff; font-weight: 700;" onclick="confirmDesktopVpnConnect()">🔌 Connect Now</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Toast Notifications Container -->
     <div id="toast-box"></div>
 
@@ -7355,6 +7640,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 switchTab('fleet');
                 fetchFleet();
             }
+            initDesktopPortalShell();
         }
 
         async function handleLoginSubmit(e) {
@@ -7397,6 +7683,10 @@ HTML_PAGE = """<!DOCTYPE html>
         }
 
         async function handleLogout() {
+            if (isDesktopApp() && window.pywebview?.api?.disconnect_vpn) {
+                try { await window.pywebview.api.disconnect_vpn(); } catch (e) {}
+                try { await apiFetch('/api/desktop/vpn/disconnect', { method: 'POST' }); } catch (e) {}
+            }
             try {
                 await apiFetch('/api/logout', { method: 'POST' });
             } catch (e) {}
@@ -8949,6 +9239,206 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
 
         function isPrivateLanIp(ip) {
             return /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(String(ip || '').trim());
+        }
+
+        let desktopVpnClients = [];
+        let desktopVpnActive = null;
+
+        function isDesktopApp() {
+            return Boolean((typeof window !== 'undefined' && window.pywebview && window.pywebview.api) ||
+                (typeof navigator !== 'undefined' && navigator.userAgent && navigator.userAgent.includes('GavasahDesktop')));
+        }
+
+        async function initDesktopPortalShell() {
+            if (!isDesktopApp()) return;
+            document.body.classList.add('is-desktop-app');
+            await refreshDesktopVpnState();
+            if (typeof renderTable === 'function' && fleetData.length > 0) renderTable(fleetData);
+        }
+
+        async function refreshDesktopVpnState() {
+            if (!isDesktopApp()) return;
+            try {
+                const res = await apiFetch('/api/desktop/vpn/clients?t=' + Date.now());
+                if (res.ok) {
+                    const data = await res.json();
+                    desktopVpnClients = Array.isArray(data.clients) ? data.clients : [];
+                    const sel = document.getElementById('desktop-vpn-site-select');
+                    if (sel) {
+                        const prev = sel.value;
+                        sel.innerHTML = desktopVpnClients.map(c =>
+                            `<option value="${escapeHtml(c.client_id)}">${c.status === 'online' ? '🟢' : '🔴'} ${escapeHtml(c.name)} (${escapeHtml(c.virtual_subnet || '')})</option>`
+                        ).join('') || '<option value="">No authorized sites</option>';
+                        if (prev && desktopVpnClients.some(x => x.client_id === prev)) sel.value = prev;
+                    }
+                }
+            } catch (e) {}
+
+            try {
+                if (window.pywebview?.api?.get_vpn_status) {
+                    const st = await window.pywebview.api.get_vpn_status();
+                    desktopVpnActive = (st && st.connected && st.session) ? st.session : null;
+                }
+            } catch (e) {}
+            renderDesktopVpnBar();
+        }
+
+        function renderDesktopVpnBar() {
+            const pill = document.getElementById('desktop-vpn-status-pill');
+            const cBtn = document.getElementById('desktop-vpn-connect-btn');
+            const dBtn = document.getElementById('desktop-vpn-disconnect-btn');
+            const sumEl = document.getElementById('desktop-vpn-route-summary');
+            const sel = document.getElementById('desktop-vpn-site-select');
+            if (!pill) return;
+
+            if (desktopVpnActive) {
+                pill.className = 'desktop-vpn-pill connected';
+                pill.textContent = `🟢 LAN Connected: ${desktopVpnActive.client_name || desktopVpnActive.client_id}`;
+                if (sel && desktopVpnActive.client_id) sel.value = desktopVpnActive.client_id;
+                if (cBtn) cBtn.textContent = '🔀 Switch Mode / Site';
+                if (dBtn) dBtn.style.display = 'inline-flex';
+                if (sumEl) {
+                    const modeLbl = desktopVpnActive.mode === 'direct_lan' ? 'Direct LAN' : (desktopVpnActive.mode === 'nat_1to1' ? '1:1 NAT' : 'Full L3 + UDP Relay');
+                    const subTxt = desktopVpnActive.mode === 'direct_lan' ? (desktopVpnActive.lan_subnet || '') : `${desktopVpnActive.virtual_subnet || ''} ↔ ${desktopVpnActive.lan_subnet || 'LAN'}`;
+                    sumEl.textContent = `${modeLbl} • ${subTxt}`;
+                }
+            } else {
+                pill.className = 'desktop-vpn-pill';
+                pill.textContent = '⚪ Remote LAN: Disconnected';
+                if (cBtn) cBtn.textContent = '🔌 Connect Remote LAN';
+                if (dBtn) dBtn.style.display = 'none';
+                if (sumEl) sumEl.textContent = '';
+            }
+        }
+
+        function onDesktopModeChange() {
+            const chosen = document.querySelector('input[name="desk-vpn-mode"]:checked')?.value || 'full_l3';
+            const wrap = document.getElementById('desk-direct-ips-wrap');
+            if (wrap) wrap.style.display = (chosen === 'direct_lan') ? 'block' : 'none';
+            renderDesktopModalDeviceMap(document.getElementById('desk-modal-client-id')?.value || '', chosen);
+        }
+
+        function renderDesktopModalDeviceMap(clientId, mode) {
+            const box = document.getElementById('desk-device-map-list');
+            if (!box) return;
+            const c = desktopVpnClients.find(x => x.client_id === clientId);
+            const devs = (c && Array.isArray(c.devices)) ? c.devices : [];
+            if (!devs.length) {
+                box.innerHTML = `<div style="color: #64748b;">No LAN devices cached yet — full ${mode === 'direct_lan' ? escapeHtml(c?.lan_subnet || 'LAN subnet') : escapeHtml(c?.virtual_subnet || '10.99.x.0/24')} routing active on connect.</div>`;
+                return;
+            }
+            box.innerHTML = devs.map(d => {
+                const targetIp = (mode === 'direct_lan') ? d.real_ip : (d.virtual_ip || d.real_ip);
+                return `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,0.05);">
+                    <span style="color:#cbd5e1;">${escapeHtml(d.name)}</span>
+                    <span style="color:#38bdf8;">Use: <b>${escapeHtml(targetIp)}</b> <span style="color:#64748b;">(Site IP: ${escapeHtml(d.real_ip)})</span></span>
+                </div>`;
+            }).join('');
+        }
+
+        async function openDesktopVpnModal(clientIdArg) {
+            if (!isDesktopApp()) return;
+            const sel = document.getElementById('desktop-vpn-site-select');
+            const cid = clientIdArg || (sel ? sel.value : '');
+            if (!cid) {
+                showToast('Select an online client site first', 'error');
+                return;
+            }
+            if (desktopVpnClients.length === 0) await refreshDesktopVpnState();
+            const site = desktopVpnClients.find(x => x.client_id === cid);
+            document.getElementById('desk-modal-client-id').value = cid;
+            document.getElementById('desk-modal-site-title').textContent = site ? `${site.name} (${cid})` : cid;
+            document.getElementById('desk-modal-subnet-info').textContent = site
+                ? `Site LAN: ${site.lan_subnet || 'Auto'}  •  Conflict-Free Virtual NAT: ${site.virtual_subnet || 'Auto'}`
+                : 'Select connection mode';
+            const defRadio = document.querySelector('input[name="desk-vpn-mode"][value="full_l3"]');
+            if (defRadio) defRadio.checked = true;
+            onDesktopModeChange();
+
+            const warnEl = document.getElementById('desk-wg-prereq-warn');
+            const instBtn = document.getElementById('desk-modal-install-wg-btn');
+            if (warnEl) warnEl.style.display = 'none';
+            if (instBtn) instBtn.style.display = 'none';
+            try {
+                if (window.pywebview?.api?.check_vpn_prerequisites) {
+                    const pre = await window.pywebview.api.check_vpn_prerequisites();
+                    if (pre && !pre.ready) {
+                        if (warnEl) {
+                            warnEl.textContent = `⚠️ ${pre.install_hint || 'WireGuard client is required on this computer.'}`;
+                            warnEl.style.display = 'block';
+                        }
+                        if (instBtn && pre.can_auto_install) instBtn.style.display = 'inline-flex';
+                    }
+                }
+            } catch (e) {}
+            document.getElementById('desktop-vpn-modal').classList.add('active');
+        }
+
+        function closeDesktopVpnModal() {
+            document.getElementById('desktop-vpn-modal').classList.remove('active');
+        }
+
+        async function installDesktopWireGuard() {
+            const btn = document.getElementById('desk-modal-install-wg-btn');
+            if (btn) { btn.disabled = true; btn.textContent = 'Installing WireGuard...'; }
+            try {
+                const res = await window.pywebview.api.install_wireguard();
+                if (res && res.ok) {
+                    showToast('WireGuard installed cleanly! Click Connect Now.', 'success');
+                    openDesktopVpnModal(document.getElementById('desk-modal-client-id').value);
+                } else {
+                    showToast('Install failed: ' + ((res && res.output) || 'Please install WireGuard manually'), 'error');
+                }
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '⬇ Install WireGuard Driver'; }
+            }
+        }
+
+        async function confirmDesktopVpnConnect() {
+            const cid = document.getElementById('desk-modal-client-id').value;
+            const mode = document.querySelector('input[name="desk-vpn-mode"]:checked')?.value || 'full_l3';
+            const rawTargets = (document.getElementById('desk-direct-ips-input')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+            const btn = document.getElementById('desk-modal-connect-confirm');
+            if (btn) { btn.disabled = true; btn.textContent = 'Connecting...'; }
+            try {
+                const kp = await window.pywebview.api.prepare_keypair();
+                if (!kp || !kp.public_key) throw new Error('Failed to generate local WireGuard keypair');
+                const res = await apiFetch('/api/desktop/vpn/connect', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ client_id: cid, mode: mode, target_ips: rawTargets, client_pubkey: kp.public_key })
+                });
+                const vpnCfg = await res.json();
+                if (!res.ok || !vpnCfg.ok) throw new Error(vpnCfg.error || 'Hub rejected VPN session');
+
+                const up = await window.pywebview.api.connect_vpn(vpnCfg);
+                if (!up || !up.ok) {
+                    try { await apiFetch('/api/desktop/vpn/disconnect', { method: 'POST' }); } catch (e) {}
+                    throw new Error((up && up.error) || 'Failed to start local WireGuard tunnel');
+                }
+                desktopVpnActive = up.session;
+                renderDesktopVpnBar();
+                closeDesktopVpnModal();
+                showToast(`Remote LAN connected (${vpnCfg.mode === 'direct_lan' ? vpnCfg.lan_subnet : vpnCfg.virtual_subnet})!`, 'success');
+                if (typeof renderTable === 'function' && fleetData.length > 0) renderTable(fleetData);
+            } catch (err) {
+                showToast('Remote LAN failed: ' + err.message, 'error');
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '🔌 Connect Now'; }
+            }
+        }
+
+        async function disconnectDesktopVpn() {
+            try {
+                if (window.pywebview?.api?.disconnect_vpn) await window.pywebview.api.disconnect_vpn();
+            } catch (e) {}
+            try {
+                await apiFetch('/api/desktop/vpn/disconnect', { method: 'POST' });
+            } catch (e) {}
+            desktopVpnActive = null;
+            renderDesktopVpnBar();
+            showToast('Remote LAN tunnel disconnected cleanly.', 'success');
+            if (typeof renderTable === 'function' && fleetData.length > 0) renderTable(fleetData);
         }
 
         async function runGatewayInitiation(type) {
@@ -10824,6 +11314,17 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                     <button type="button" class="action-menu-item" style="color: #38bdf8;" onclick="openSnapshotModal('${c.client_id}', '${escapeHtml(c.name)}'); closeAllActionMenus();">
                                         <span>📸</span> Snapshots & Backups
                                     </button>
+                                    ${isDesktopApp() ? (
+                                        (desktopVpnActive && desktopVpnActive.client_id === c.client_id) ? `
+                                        <button type="button" class="action-menu-item" style="color: #f87171;" onclick="disconnectDesktopVpn(); closeAllActionMenus();">
+                                            <span>⏹</span> Disconnect Remote LAN
+                                        </button>
+                                        ` : `
+                                        <button type="button" class="action-menu-item" style="color: #34d399; font-weight: 700;" onclick="openDesktopVpnModal('${c.client_id}'); closeAllActionMenus();">
+                                            <span>🔌</span> Connect Remote LAN
+                                        </button>
+                                        `
+                                    ) : ''}
                                     <!-- Remote Reboot: Accessible to Manufacturer, Dealer, and Integrator -->
                                     <button type="button" class="action-menu-item" style="color: #fb7185;" onclick="triggerClientReboot('${c.client_id}', '${escapeHtml(c.name)}'); closeAllActionMenus();" title="Remotely reboot this client gateway controller hardware">
                                         <span>🔄</span> Remote Reboot Gateway
@@ -13728,6 +14229,45 @@ class DealerPortalHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(content)
             return
 
+        elif parsed.path == '/api/desktop/vpn/clients':
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {'error': 'Authentication required'})
+                return
+            c_data = load_clients_state()
+            all_clients = list(c_data.values())
+            if user['role'] == 'manufacturer':
+                scoped = all_clients
+            elif user['role'] == 'dealer':
+                scoped = [c for c in all_clients if c.get('dealer_id') == user['id']]
+            elif user['role'] == 'integrator':
+                scoped = [c for c in all_clients if c.get('integrator_id') == user['id']]
+            else:
+                scoped = []
+
+            out_list = []
+            for c in scoped:
+                lan_sub, local_ip = _derive_lan_subnet(c)
+                v_sub = virtual_subnet_for_slot(c.get('vpn_slot'))
+                out_list.append({
+                    'client_id': c.get('client_id'),
+                    'name': c.get('name'),
+                    'status': c.get('status'),
+                    'domain': c.get('domain'),
+                    'wg_ip': c.get('wg_ip'),
+                    'vpn_slot': c.get('vpn_slot'),
+                    'virtual_subnet': v_sub,
+                    'lan_subnet': lan_sub,
+                    'local_ip': local_ip,
+                    'knx_ip': c.get('knx_ip'),
+                    'devices': _build_client_device_map(c, v_sub),
+                })
+            tok_key = self.headers.get('Authorization', '').replace('Bearer ', '').strip() or user.get('id')
+            with DESKTOP_VPN_LOCK:
+                act_s = DESKTOP_VPN_SESSIONS.get(tok_key)
+            self.send_json(200, {'ok': True, 'clients': out_list, 'active_session': act_s})
+            return
+
         # 3. Fleet Inventory (Scoped by Role)
         elif parsed.path == '/api/fleet':
             user = self.get_authenticated_user()
@@ -14111,12 +14651,14 @@ class DealerPortalHandler(http.server.BaseHTTPRequestHandler):
             wg_ip = client.get('wg_ip', '10.42.0.2')
             wg_priv = client.get('wg_privkey', '')
             auth_sec = client.get('auth_secret', '')
+            virt_sub = virtual_subnet_for_slot(client.get('vpn_slot')) or ''
 
             script = f'''#!/bin/bash
 # ==============================================================================
 # GAVASAH Zero-Touch Automated Gateway Provisioner
 # Site: {client.get('name', client_id)} ({client_id})
 # Virtual Mesh IP: {wg_ip}
+# VirtualSubnet: {virt_sub}
 # ==============================================================================
 set -e
 echo "[*] Initializing GAVASAH Zero-Touch WireGuard Mesh Provisioner..."
@@ -14190,8 +14732,10 @@ echo "[OK] Zero-Touch Provisioning Complete! WireGuard Virtual Mesh IP: {wg_ip}"
 
             wg_ip = client.get('wg_ip', '10.42.0.2')
             wg_priv = client.get('wg_privkey', '')
+            virt_sub = virtual_subnet_for_slot(client.get('vpn_slot')) or ''
 
-            conf = f'''[Interface]
+            conf = f'''# VirtualSubnet: {virt_sub}
+[Interface]
 Address = {wg_ip}/16
 PrivateKey = {wg_priv}
 
@@ -15604,6 +16148,132 @@ PersistentKeepalive = 25
             })
             return
 
+        elif parsed.path == '/api/desktop/vpn/connect':
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {'error': 'Authentication required'})
+                return
+            raw_body = self.read_request_body()
+            body = json.loads(raw_body) if raw_body else {}
+            cid = str(body.get('client_id') or '').strip()
+            mode = str(body.get('mode') or 'full_l3').strip()
+            if mode not in ('full_l3', 'nat_1to1', 'direct_lan'):
+                mode = 'full_l3'
+            client_pubkey = str(body.get('client_pubkey') or '').strip()
+            if not cid or not client_pubkey or len(client_pubkey) < 40:
+                self.send_json(400, {'ok': False, 'error': 'client_id and valid WireGuard client_pubkey are required'})
+                return
+
+            c_data = load_clients_state()
+            client = c_data.get(cid)
+            if not client:
+                self.send_json(404, {'ok': False, 'error': 'Client site not found'})
+                return
+            if user['role'] == 'dealer' and client.get('dealer_id') != user['id']:
+                self.send_json(403, {'ok': False, 'error': 'Access denied to this client site'})
+                return
+            if user['role'] == 'integrator' and client.get('integrator_id') != user['id']:
+                self.send_json(403, {'ok': False, 'error': 'Access denied to this client site'})
+                return
+            if not client.get('wg_ip') or not client.get('wg_pubkey'):
+                self.send_json(409, {'ok': False, 'error': 'Client gateway does not have an active WireGuard keypair yet'})
+                return
+
+            lan_sub, _ = _derive_lan_subnet(client)
+            v_slot = client.get('vpn_slot') or allocate_next_vpn_slot()
+            v_sub = virtual_subnet_for_slot(v_slot)
+
+            direct_cidrs = []
+            if mode == 'direct_lan':
+                raw_ips = body.get('target_ips') or []
+                for tip in raw_ips:
+                    t_str = str(tip).strip()
+                    if re.match(r'^(\d{1,3}\.){3}\d{1,3}(/\d{1,2})?$', t_str):
+                        direct_cidrs.append(t_str if '/' in t_str else f"{t_str}/32")
+                if not direct_cidrs:
+                    if not lan_sub:
+                        self.send_json(400, {'ok': False, 'error': 'Site LAN subnet unknown; use Full Layer-3 Virtual NAT mode or specify /32 IP(s)'})
+                        return
+                    direct_cidrs = [lan_sub]
+
+            sess_key = self.headers.get('Authorization', '').replace('Bearer ', '').strip() or user.get('id')
+            _cleanup_desktop_vpn_session(sess_key, c_data=c_data)
+
+            with DESKTOP_VPN_LOCK:
+                if mode == 'direct_lan':
+                    for other in DESKTOP_VPN_SESSIONS.values():
+                        if other.get('client_id') != cid:
+                            overlap = set(direct_cidrs) & set(other.get('direct_cidrs') or [])
+                            if overlap:
+                                self.send_json(409, {'ok': False, 'error': f"Direct subnet/IP {', '.join(sorted(overlap))} currently held by another active Direct LAN session. Use Full Layer-3 Virtual NAT mode for conflict-free access."})
+                                return
+
+                used_desk = {s['desktop_wg_ip'] for s in DESKTOP_VPN_SESSIONS.values()}
+                desk_ip = None
+                for oct3 in range(250, 255):
+                    for oct4 in range(2, 254):
+                        cand = f"10.42.{oct3}.{oct4}"
+                        if cand not in used_desk:
+                            desk_ip = cand
+                            break
+                    if desk_ip:
+                        break
+                if not desk_ip:
+                    self.send_json(503, {'ok': False, 'error': 'Desktop VPN IP pool full'})
+                    return
+
+                allowed_for_laptop = [f"10.42.0.1/32", f"{client['wg_ip']}/32"]
+                if mode == 'direct_lan':
+                    allowed_for_laptop.extend(direct_cidrs)
+                else:
+                    allowed_for_laptop.append(v_sub)
+
+                DESKTOP_VPN_SESSIONS[sess_key] = {
+                    'session_key': sess_key,
+                    'user_id': user.get('id'),
+                    'client_id': cid,
+                    'mode': mode,
+                    'desktop_wg_ip': desk_ip,
+                    'desktop_pubkey': client_pubkey,
+                    'gateway_wg_ip': client['wg_ip'],
+                    'virtual_subnet': None if mode == 'direct_lan' else v_sub,
+                    'direct_cidrs': direct_cidrs,
+                    'created_at': int(time.time()),
+                }
+
+                sync_wireguard_peer(client_pubkey, desk_ip)
+                sync_wireguard_peer(client['wg_pubkey'], client['wg_ip'], virtual_subnet=v_sub, direct_cidrs=direct_cidrs)
+                _rebuild_desktop_vpn_firewall()
+
+            self.send_json(200, {
+                'ok': True,
+                'client_id': cid,
+                'client_name': client.get('name', cid),
+                'mode': mode,
+                'desktop_wg_ip': desk_ip,
+                'gateway_wg_ip': client['wg_ip'],
+                'server_public_key': WG_SERVER_PUBKEY,
+                'endpoint': WG_ENDPOINT,
+                'allowed_ips': allowed_for_laptop,
+                'persistent_keepalive': 25,
+                'virtual_subnet': v_sub,
+                'lan_subnet': lan_sub,
+                'relay_port': 39990,
+                'auth_key': client.get('auth_secret', ''),
+                'device_map': _build_client_device_map(client, None if mode == 'direct_lan' else v_sub),
+            })
+            return
+
+        elif parsed.path == '/api/desktop/vpn/disconnect':
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {'error': 'Authentication required'})
+                return
+            sess_key = self.headers.get('Authorization', '').replace('Bearer ', '').strip() or user.get('id')
+            prev = _cleanup_desktop_vpn_session(sess_key)
+            self.send_json(200, {'ok': True, 'disconnected': bool(prev)})
+            return
+
         elif parsed.path == '/api/manufacturer/commit_initiation':
             user = self.get_authenticated_user()
             if not user or user.get('role') != 'manufacturer':
@@ -16101,8 +16771,9 @@ PersistentKeepalive = 25
 
             # Zero-Touch WireGuard Mesh IP Allocation (Option A)
             wg_ip = allocate_next_wg_ip()
+            vpn_slot = allocate_next_vpn_slot()
             wg_priv, wg_pub = generate_wg_keypair()
-            sync_wireguard_peer(wg_pub, wg_ip)
+            sync_wireguard_peer(wg_pub, wg_ip, virtual_subnet=virtual_subnet_for_slot(vpn_slot))
 
             # Auto-assign OpenSSH Ed25519 keypair if not provided
             if not ssh_key:
@@ -16193,6 +16864,7 @@ PersistentKeepalive = 25
                 'dashboard_port': dash_port,
                 'ssh_port': ssh_port,
                 'wg_ip': wg_ip,
+                'vpn_slot': vpn_slot,
                 'wg_pubkey': wg_pub,
                 'wg_privkey': wg_priv,
                 'tunnel_mode': 'wireguard',
@@ -16245,6 +16917,7 @@ PersistentKeepalive = 25
                 'ok': True,
                 'client': new_client,
                 'wg_ip': wg_ip,
+                'vpn_slot': vpn_slot,
                 'wg_pubkey': wg_pub,
                 'bootstrap_cmd': bootstrap_cmd
             })

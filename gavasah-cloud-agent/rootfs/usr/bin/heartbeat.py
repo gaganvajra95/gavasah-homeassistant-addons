@@ -212,6 +212,9 @@ def enforce_lock_state(activated, opts):
             subprocess.run(["wg-quick", "down", "wg0"], capture_output=True, timeout=4)
             subprocess.run(["ip", "link", "delete", "dev", "wg0"], capture_output=True, timeout=4)
             subprocess.run(["pkill", "-f", "socat"], capture_output=True, timeout=3)
+            subprocess.run(["pkill", "-f", "lan_relay.py"], capture_output=True, timeout=3)
+            subprocess.run(["iptables", "-t", "nat", "-F", "GAVASAH_LAN_PREROUTE"], capture_output=True, timeout=3)
+            subprocess.run(["iptables", "-t", "nat", "-F", "GAVASAH_LAN_POSTROUTE"], capture_output=True, timeout=3)
         except Exception:
             pass
 

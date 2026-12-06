@@ -11,3 +11,8 @@ scratch/
 *.env
 .DS_Store
 Thumbs.db
+
+# Desktop Packager Build Artifacts
+desktop_app/build/
+desktop_app/dist/
+desktop_app/*.spec

@@ -273,6 +273,69 @@ if cid:
         # Verify
         show_res = subprocess.run(['wg', 'show', 'wg0'], capture_output=True, text=True)
         if show_res.returncode == 0:
+            subprocess.run(['modprobe', 'xt_NETMAP'], capture_output=True)
+            subprocess.run(['sysctl', '-w', 'net.ipv4.ip_forward=1'], capture_output=True)
+
+            # Configure 1:1 NAT (10.99.<slot>.0/24 <-> physical LAN) + MASQUERADE for remote desktop tools
+            virt_subnet = ""
+            wg_ip_only = "10.42.0.2"
+            for line in wg_conf_content.splitlines():
+                ls = line.strip()
+                if ls.startswith('# VirtualSubnet:'):
+                    virt_subnet = ls.split(':', 1)[1].strip()
+                elif ls.startswith('Address'):
+                    wg_ip_only = ls.split('=', 1)[1].strip().split('/')[0]
+
+            lan_if = ""
+            lan_subnet = ""
+            lan_ip = ""
+            try:
+                rt = subprocess.run(['ip', '-o', '-f', 'inet', 'route', 'show', 'default'], capture_output=True, text=True)
+                for rline in (rt.stdout or '').splitlines():
+                    parts = rline.split()
+                    if 'dev' in parts:
+                        cand_if = parts[parts.index('dev') + 1]
+                        if cand_if != 'wg0':
+                            lan_if = cand_if
+                            break
+                if lan_if:
+                    ia = subprocess.run(['ip', '-o', '-f', 'inet', 'addr', 'show', 'dev', lan_if], capture_output=True, text=True)
+                    import ipaddress
+                    for aline in (ia.stdout or '').splitlines():
+                        for tok in aline.split():
+                            if '/' in tok and not tok.startswith('127.'):
+                                iface_net = ipaddress.ip_interface(tok)
+                                lan_ip = str(iface_net.ip)
+                                lan_subnet = str(iface_net.network)
+                                break
+                        if lan_subnet:
+                            break
+            except Exception as nat_ex:
+                print(f"[!] LAN detection notice: {nat_ex}")
+
+            if lan_if and lan_subnet:
+                with open('/data/lan_nat_env.json', 'w', encoding='utf-8') as nf:
+                    json.dump({'wg_ip': wg_ip_only, 'lan_if': lan_if, 'lan_ip': lan_ip, 'lan_subnet': lan_subnet, 'virtual_subnet': virt_subnet, 'auth_key': sec}, nf)
+                subprocess.run(['iptables', '-t', 'nat', '-N', 'GAVASAH_LAN_PREROUTE'], capture_output=True)
+                subprocess.run(['iptables', '-t', 'nat', '-F', 'GAVASAH_LAN_PREROUTE'], capture_output=True)
+                subprocess.run(['iptables', '-t', 'nat', '-N', 'GAVASAH_LAN_POSTROUTE'], capture_output=True)
+                subprocess.run(['iptables', '-t', 'nat', '-F', 'GAVASAH_LAN_POSTROUTE'], capture_output=True)
+                if subprocess.run(['iptables', '-t', 'nat', '-C', 'PREROUTING', '-j', 'GAVASAH_LAN_PREROUTE'], capture_output=True).returncode != 0:
+                    subprocess.run(['iptables', '-t', 'nat', '-I', 'PREROUTING', '1', '-j', 'GAVASAH_LAN_PREROUTE'], capture_output=True)
+                if subprocess.run(['iptables', '-t', 'nat', '-C', 'POSTROUTING', '-j', 'GAVASAH_LAN_POSTROUTE'], capture_output=True).returncode != 0:
+                    subprocess.run(['iptables', '-t', 'nat', '-I', 'POSTROUTING', '1', '-j', 'GAVASAH_LAN_POSTROUTE'], capture_output=True)
+                if virt_subnet:
+                    nm = subprocess.run(['iptables', '-t', 'nat', '-A', 'GAVASAH_LAN_PREROUTE', '-i', 'wg0', '-d', virt_subnet, '-j', 'NETMAP', '--to', lan_subnet], capture_output=True, text=True)
+                    if nm.returncode == 0:
+                        print(f"[✓] 1:1 NAT mapped {virt_subnet} <-> {lan_subnet} ({lan_if})")
+                    else:
+                        print(f"[!] 1:1 NETMAP unavailable on kernel: {nm.stderr.strip()}")
+                subprocess.run(['iptables', '-t', 'nat', '-A', 'GAVASAH_LAN_POSTROUTE', '-s', '10.42.0.0/16', '-o', lan_if, '-j', 'MASQUERADE'], capture_output=True)
+                if subprocess.run(['iptables', '-t', 'filter', '-C', 'FORWARD', '-i', 'wg0', '-o', lan_if, '-j', 'ACCEPT'], capture_output=True).returncode != 0:
+                    subprocess.run(['iptables', '-t', 'filter', '-I', 'FORWARD', '1', '-i', 'wg0', '-o', lan_if, '-j', 'ACCEPT'], capture_output=True)
+                if subprocess.run(['iptables', '-t', 'filter', '-C', 'FORWARD', '-i', lan_if, '-o', 'wg0', '-m', 'state', '--state', 'RELATED,ESTABLISHED', '-j', 'ACCEPT'], capture_output=True).returncode != 0:
+                    subprocess.run(['iptables', '-t', 'filter', '-I', 'FORWARD', '1', '-i', lan_if, '-o', 'wg0', '-m', 'state', '--state', 'RELATED,ESTABLISHED', '-j', 'ACCEPT'], capture_output=True)
+
             print("[✓] WireGuard Mesh Tunnel Active:\n" + show_res.stdout.strip())
         else:
             print("[!] WireGuard interface verification failed")
@@ -337,8 +400,20 @@ is_device_activated() {
 
 sleep 2
 TUNNEL_PID=""
+RELAY_PID=""
 while true; do
     if is_device_activated; then
+        if [ -z "$RELAY_PID" ] || ! kill -0 "$RELAY_PID" 2>/dev/null; then
+            if [ -f /data/lan_nat_env.json ]; then
+                R_WG=$(jq -r '.wg_ip // empty' /data/lan_nat_env.json 2>/dev/null)
+                R_LAN=$(jq -r '.lan_ip // "0.0.0.0"' /data/lan_nat_env.json 2>/dev/null)
+                R_KEY=$(jq -r '.auth_key // empty' /data/lan_nat_env.json 2>/dev/null)
+                if [ -n "$R_WG" ] && [ -n "$R_KEY" ]; then
+                    python3 /usr/bin/lan_relay.py --wg-ip "$R_WG" --lan-ip "$R_LAN" --auth-key "$R_KEY" &
+                    RELAY_PID=$!
+                fi
+            fi
+        fi
         if [ -z "$TUNNEL_PID" ] || ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
             autossh -M 0 -N \
                 -o "ConnectTimeout=5" \
@@ -353,6 +428,10 @@ while true; do
             echo "[✓] AutoSSH tunnel started (PID $TUNNEL_PID)."
         fi
     else
+        if [ -n "$RELAY_PID" ] && kill -0 "$RELAY_PID" 2>/dev/null; then
+            kill "$RELAY_PID" 2>/dev/null || true
+            RELAY_PID=""
+        fi
         if [ -n "$TUNNEL_PID" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
             echo "[!] Activate the device first — stopping AutoSSH reverse tunnel."
             kill -9 "$TUNNEL_PID" 2>/dev/null || true
