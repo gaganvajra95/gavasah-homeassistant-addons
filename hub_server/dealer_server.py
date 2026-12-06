@@ -1009,17 +1009,17 @@ def init_sqlite_database():
             for row in unserialed:
                 cid = row['client_id']
                 sn = generate_serial_number()
-                mac = '4E:5B:1C:0E:EF:8D'
+                mac = ''
                 try:
                     net_d = json.loads(row['network_json'] or '{}')
-                    mac = net_d.get('mac') or net_d.get('mac_address') or mac
+                    mac = net_d.get('mac') or net_d.get('mac_address') or ''
                 except Exception:
                     pass
                 conn.execute("UPDATE clients SET serial_number = ?, mac_address = ? WHERE client_id = ?", (sn, mac, cid))
                 conn.execute("""INSERT OR REPLACE INTO gateway_devices 
                     (serial_number, mac_address, device_ip, model, rebranded_title, knx_loopback_locked, auth_secret, dashboard_port, ssh_port, status, linked_client_id, linked_dealer_id, initiated_at, linked_at)
-                    VALUES (?, ?, ?, 'GAVASAH-KNX-IP-01', 'GAVASAH KNX IP Router', 1, ?, ?, ?, 'linked', ?, ?, ?, ?)""",
-                    (sn, mac, '127.0.0.1', row['auth_secret'], row['dashboard_port'], row['ssh_port'], cid, row['dealer_id'], int(time.time()), int(time.time()))
+                    VALUES (?, ?, ?, 'GAVASAH-GW', 'GAVASAH Smart Gateway', 0, ?, ?, ?, 'linked', ?, ?, ?, ?)""",
+                    (sn, mac, '', row['auth_secret'], row['dashboard_port'], row['ssh_port'], cid, row['dealer_id'], int(time.time()), int(time.time()))
                 )
             conn.commit()
 
@@ -1078,7 +1078,7 @@ def init_sqlite_database():
                         auth_data = json.load(f)
                     ow = auth_data.get('owner', {})
                     if ow:
-                        conn.execute("INSERT OR REPLACE INTO owner VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        conn.execute("INSERT OR REPLACE INTO owner (id, username, name, role, salt, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                             (ow.get('id', 'owner_master'), ow.get('username', 'admin'), ow.get('name', 'Master Manufacturer'),
                              ow.get('role', 'manufacturer'), ow.get('salt', ''), ow.get('password_hash', ''), ow.get('created_at', int(time.time())))
                         )
@@ -1102,72 +1102,10 @@ def init_sqlite_database():
                 except Exception as e:
                     print(f"[!] Migration error: {e}")
             else:
-                owner_salt, owner_hash = hash_password("gavasah2026!")
-                conn.execute("INSERT INTO owner VALUES (?, ?, ?, ?, ?, ?, ?)",
+                owner_pwd = os.environ.get('GAVASAH_INIT_OWNER_PASS') or secrets.token_urlsafe(16)
+                owner_salt, owner_hash = hash_password(owner_pwd)
+                conn.execute("INSERT INTO owner (id, username, name, role, salt, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     ('owner_master', 'admin', 'Master Manufacturer', 'manufacturer', owner_salt, owner_hash, int(time.time()))
-                )
-                d1_salt, d1_hash = hash_password("apex123!")
-                conn.execute("""INSERT INTO dealers (
-                    id, username, name, password_plain, email, phone, role, status, salt, password_hash, created_at, branding_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    ('dealer_apex', 'apex_dealer', 'Apex Smart Automation', 'apex123!', 'contact@apexsmart.in', '+91 98490 12345', 'dealer', 'active', d1_salt, d1_hash, int(time.time()) - 86400*30, '{}')
-                )
-                d2_salt, d2_hash = hash_password("vajra123!")
-                conn.execute("""INSERT INTO dealers (
-                    id, username, name, password_plain, email, phone, role, status, salt, password_hash, created_at, branding_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    ('dealer_vajra', 'vajra_knx', 'Vajra KNX Solutions', 'vajra123!', 'sales@vajraknx.com', '+91 99887 76655', 'dealer', 'active', d2_salt, d2_hash, int(time.time()) - 86400*15, '{}')
-                )
-                i1_salt, i1_hash = hash_password("rajesh123!")
-                conn.execute("INSERT INTO integrators VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    ('int_apex_rajesh', 'dealer_apex', 'Apex Smart Automation', 'rajesh_knx', 'Rajesh Kumar (Lead Integrator)', 'rajesh123!', 'rajesh@apexsmart.in', '+91 98450 11223', 'integrator', 'active', i1_salt, i1_hash, int(time.time()) - 86400*20)
-                )
-                i2_salt, i2_hash = hash_password("vikram123!")
-                conn.execute("INSERT INTO integrators VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    ('int_apex_vikram', 'dealer_apex', 'Apex Smart Automation', 'vikram_knx', 'Vikram Patel (Field Tech)', 'vikram123!', 'vikram@apexsmart.in', '+91 98450 33445', 'integrator', 'active', i2_salt, i2_hash, int(time.time()) - 86400*10)
-                )
-                i3_salt, i3_hash = hash_password("suresh123!")
-                conn.execute("INSERT INTO integrators VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    ('int_vajra_suresh', 'dealer_vajra', 'Vajra KNX Solutions', 'suresh_knx', 'Suresh Reddy (Systems Eng)', 'suresh123!', 'suresh@vajraknx.com', '+91 97400 55667', 'integrator', 'active', i3_salt, i3_hash, int(time.time()) - 86400*12)
-                )
-
-            if os.path.exists(STATE_FILE):
-                try:
-                    with open(STATE_FILE, 'r', encoding='utf-8') as f:
-                        c_data = json.load(f)
-                    for cid, c in c_data.items():
-                        conn.execute("""INSERT OR REPLACE INTO clients (
-                            client_id, name, dealer_id, dealer_name, integrator_id, integrator_name,
-                            domain, auth_secret, dashboard_port, ssh_port, knx_ip, knx_port,
-                            last_heartbeat, status, remote_enabled, system_json, network_json, knx_json,
-                            wg_ip, wg_pubkey, wg_privkey, tunnel_mode
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (c.get('client_id', cid), c.get('name', cid), c.get('dealer_id', 'dealer_apex'), c.get('dealer_name', 'Apex Smart Automation'),
-                             c.get('integrator_id', 'int_apex_rajesh'), c.get('integrator_name', 'Rajesh Kumar (Lead Integrator)'), c.get('domain', f"{cid}.gavasah.com"),
-                             c.get('auth_secret', ''), int(c.get('dashboard_port', 10001)), int(c.get('ssh_port', 22001)),
-                             c.get('knx_ip', '192.168.1.111'), int(c.get('knx_port', 3671)), int(c.get('last_heartbeat', int(time.time()))),
-                             c.get('status', 'online'), 1 if c.get('remote_enabled', True) else 0,
-                             json.dumps(c.get('system', {})), json.dumps(c.get('network', {})), json.dumps(c.get('knx_status', {})),
-                             c.get('wg_ip'), c.get('wg_pubkey'), c.get('wg_privkey'), c.get('tunnel_mode', 'wireguard'))
-                        )
-                except Exception as e:
-                    print(f"[!] Clients migration error: {e}")
-            else:
-                conn.execute("""INSERT OR REPLACE INTO clients (
-                    client_id, name, dealer_id, dealer_name, integrator_id, integrator_name,
-                    domain, auth_secret, dashboard_port, ssh_port, knx_ip, knx_port,
-                    last_heartbeat, status, remote_enabled, system_json, network_json, knx_json,
-                    wg_ip, wg_pubkey, wg_privkey, tunnel_mode
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    ('sharma-villa', 'Sharma Residence (Jubilee Hills)', 'dealer_apex', 'Apex Smart Automation',
-                     'int_apex_rajesh', 'Rajesh Kumar (Lead Integrator)', 'sharma-villa.gavasah.com',
-                     '', 10001, 22001,
-                     '192.168.1.111', 3671, int(time.time()),
-                     'online', 1,
-                     json.dumps({"haos_version": "13.2", "core_version": "2026.9.3", "cpu_percent": 12.4, "memory_percent": 41.2, "disk_free_gb": 182.4}),
-                     json.dumps({"local_ipv4": "192.168.1.105", "gateway": "192.168.1.1", "mac_address": "E4:5F:01:42:33:9A"}),
-                     json.dumps({"state": "connected", "telegrams_rx": 4120, "telegrams_tx": 305}),
-                     '10.42.0.2', 'WGPUB_SHARMA_TEST_KEY_44CHARS_BASE64_OK===', 'WGPRIV_SHARMA_TEST_KEY_44CHARS_BASE64_OK==', 'wireguard')
                 )
 
             conn.commit()
@@ -5393,13 +5331,13 @@ HTML_PAGE = """<!DOCTYPE html>
                                 <span style="font-size: 20px;">⚡</span>
                                 <span style="font-size: 15px; font-weight: 700; color: #fff;">KNX-IP Gateway Automated Provisioning</span>
                             </div>
-                            <span class="badge-role" style="background: rgba(0, 240, 255, 0.12); color: #00f0ff; border-color: rgba(0, 240, 255, 0.3);">Browser-Direct Bridge &bull; 100% Offline Autonomy</span>
+                            <span class="badge-role" style="background: rgba(0, 240, 255, 0.12); color: #00f0ff; border-color: rgba(0, 240, 255, 0.3);">Server-Verified Provisioning &bull; 100% Offline Autonomy</span>
                         </div>
 
                         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 20px;">
                             <div class="form-group" style="margin: 0;">
                                 <label class="form-label">DEVICE IP ADDRESS</label>
-                                <input type="text" id="init-knx-device-ip" class="form-input" value="192.168.1.111" placeholder="e.g. 192.168.1.111" style="font-family: 'JetBrains Mono', monospace; font-size: 14px; font-weight: 600;">
+                                <input type="text" id="init-knx-device-ip" class="form-input" value="" placeholder="e.g. 192.168.1.111" style="font-family: 'JetBrains Mono', monospace; font-size: 14px; font-weight: 600;">
                                 <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Local IP of KNX-IP gateway on your workshop/bench LAN.</div>
                             </div>
 
@@ -5528,13 +5466,13 @@ HTML_PAGE = """<!DOCTYPE html>
                                 <span style="font-size: 20px;">🚀</span>
                                 <span style="font-size: 15px; font-weight: 700; color: #fff;">Standard Gateway Automated Provisioning</span>
                             </div>
-                            <span class="badge-role" style="background: rgba(16, 185, 129, 0.12); color: #10b981; border-color: rgba(16, 185, 129, 0.3);">Browser-Direct Bridge &bull; Standard Ingress</span>
+                            <span class="badge-role" style="background: rgba(16, 185, 129, 0.12); color: #10b981; border-color: rgba(16, 185, 129, 0.3);">Server-Verified Provisioning &bull; Standard Ingress</span>
                         </div>
 
                         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 20px;">
                             <div class="form-group" style="margin: 0;">
                                 <label class="form-label">DEVICE IP ADDRESS</label>
-                                <input type="text" id="init-std-device-ip" class="form-input" value="192.168.1.112" placeholder="e.g. 192.168.1.112" style="font-family: 'JetBrains Mono', monospace; font-size: 14px; font-weight: 600;">
+                                <input type="text" id="init-std-device-ip" class="form-input" value="" placeholder="e.g. 192.168.1.112" style="font-family: 'JetBrains Mono', monospace; font-size: 14px; font-weight: 600;">
                                 <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Local IP of standard gateway on your workstation LAN.</div>
                             </div>
 
@@ -8456,9 +8394,9 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
 
                 setStep(prefix, 'probe', `Port ${detectedPort} • Login OK • ${macAddress || 'Verified'}`, true);
                 setStep(prefix, 'rebrand', `Rebranded (${defaultModel}) • Port ${finalPort}`, true);
-                if (isKnx) setStep(prefix, 'knx', 'Locked 127.0.0.1:3671', true);
+                if (isKnx) setStep(prefix, 'knx', initData.addon_configured ? 'Agent Locked 127.0.0.1:3671' : 'Add-on Missing (DB Flagged)', !!initData.addon_configured);
                 setStep(prefix, 'register', `Verified & Saved • SN: ${assignedSn}`, true);
-                setStep(prefix, 'addon', initData.addon_configured ? 'Add-on Configured' : 'Core Verified', true);
+                setStep(prefix, 'addon', initData.addon_configured ? 'Add-on Configured' : 'Add-on Not Installed', !!initData.addon_configured);
 
                 if (trackerTitle) trackerTitle.innerText = `✅ Verified & Initiated on Port ${finalPort}! Added to Hardware Pool.`;
                 showToast(`Gateway ${ip} verified, rebranded (${defaultModel}, port ${finalPort}), and saved! SN: ${assignedSn}`, 'success');
@@ -9460,11 +9398,11 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                                 <div style="display: flex; align-items: center; gap: 6px; margin-top: 1px;">
                                     <span style="display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-family: 'JetBrains Mono', monospace; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.1); padding: 1px 6px; border-radius: 4px; color: #94a3b8; white-space: nowrap;" title="Gateway Local LAN IP">
                                         <span>🌐</span>
-                                        <span style="color: #f1f5f9; font-weight: 600;">${escapeHtml((c.network && (c.network.local_ipv4 || c.network.ip)) || (c.system && c.system.ip) || c.knx_ip || '192.168.1.111')}</span>
+                                        <span style="color: #f1f5f9; font-weight: 600;">${escapeHtml((c.network && (c.network.local_ipv4 || c.network.ip)) || (c.system && c.system.ip) || c.knx_ip || 'Awaiting IP')}</span>
                                     </span>
                                     <span style="display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-family: 'JetBrains Mono', monospace; background: rgba(192, 132, 252, 0.08); border: 1px solid rgba(192, 132, 252, 0.28); padding: 1px 6px; border-radius: 4px; color: #c084fc; white-space: nowrap;" title="Hardware NIC MAC Address">
                                         <span style="color: #a855f7; font-weight: 700;">MAC:</span>
-                                        <span style="font-weight: 600; letter-spacing: 0.5px;">${escapeHtml(c.mac_address || (c.network && (c.network.mac_address || c.network.mac)) || '4E:5B:1C:0E:EF:8D')}</span>
+                                        <span style="font-weight: 600; letter-spacing: 0.5px;">${escapeHtml(c.mac_address || (c.network && (c.network.mac_address || c.network.mac)) || 'Awaiting MAC')}</span>
                                     </span>
                                 </div>
                                 <div style="font-size: 10px; color: ${onb.hasOnboarded ? '#64748b' : '#d97706'}; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 250px;" title="${escapeHtml(onb.tooltip)}">
@@ -14914,7 +14852,8 @@ PersistentKeepalive = 25
                 with urllib.request.urlopen(req2, timeout=6) as r2:
                     step2 = json.loads(r2.read().decode("utf-8"))
                 if step2.get("type") != "create_entry" or not step2.get("result"):
-                    raise PermissionError(step2.get("description_placeholders", {}).get("error") or "Invalid username or password")
+                    err_msg = (step2.get("description_placeholders") or {}).get("error") or (step2.get("errors") or {}).get("base") or "Invalid username or password"
+                    raise PermissionError(err_msg)
 
                 form_data = urllib.parse.urlencode({
                     "grant_type": "authorization_code",
@@ -14988,8 +14927,16 @@ PersistentKeepalive = 25
                         mac_address = str(uc['mac_address']).strip().upper()
                         break
             if not mac_address:
-                mac_address = str(body.get('mac_address') or '').strip().upper() or 'UNPROBED-MAC'
-            logs.append(f"Hardware MAC resolved: {mac_address}")
+                try:
+                    arp_out = subprocess.run(["ip", "neigh", "show", device_ip], capture_output=True, text=True, timeout=3).stdout
+                    m_arp = re.search(r"lladdr\s+([0-9a-fA-F:]{17})", arp_out or "")
+                    if m_arp:
+                        mac_address = m_arp.group(1).upper()
+                except Exception:
+                    pass
+            if not mac_address:
+                mac_address = str(body.get('mac_address') or '').strip().upper()
+            logs.append(f"Hardware MAC resolved: {mac_address}" if mac_address else "Hardware MAC not exposed by device network API")
 
             # Allocate SN/ports in memory only (DB insert deferred until ALL steps verified)
             sn = generate_serial_number()
@@ -15071,32 +15018,55 @@ PersistentKeepalive = 25
             except Exception as ad_ex:
                 logs.append(f"Add-on options notice: {ad_ex}")
 
-            # Switch HA HTTP port to default 80 if currently on 8123 (via SSH or configuration script)
+            # Switch HA HTTP port to default 80 if currently on 8123 (via SSH with POSIX fallback for HAOS Alpine)
             active_port = detected_port
             if detected_port != 80:
-                port80_script = (
-                    "python3 -c \"import re, pathlib; "
-                    "p=pathlib.Path('/homeassistant/configuration.yaml'); "
-                    "p=p if p.exists() else pathlib.Path('/config/configuration.yaml'); "
-                    "txt=p.read_text(encoding='utf-8') if p.exists() else ''; "
-                    "txt=re.sub(r'(?m)^\\s*server_port:\\s*\\d+.*$', '  server_port: 80', txt) if 'server_port:' in txt "
-                    "else (txt.replace('http:', 'http:\\n  server_port: 80', 1) if re.search(r'(?m)^http:', txt) else txt + '\\nhttp:\\n  server_port: 80\\n'); "
-                    "p.write_text(txt, encoding='utf-8')\""
+                port80_sh = (
+                    "CFG=/homeassistant/configuration.yaml; [ -f \"$CFG\" ] || CFG=/config/configuration.yaml; "
+                    "if command -v python3 >/dev/null 2>&1; then "
+                    "python3 -c \"import pathlib,re; p=pathlib.Path('$CFG'); "
+                    "t=p.read_text(encoding='utf-8') if p.exists() else ''; "
+                    "t=re.sub(r'(?m)^[ \\t]*server_port:[ \\t]*\\d+.*$', '  server_port: 80', t) if re.search(r'(?m)^[ \\t]*server_port:', t) "
+                    "else (re.sub(r'(?m)^http:[ \\t]*$', 'http:\\n  server_port: 80', t, count=1) if re.search(r'(?m)^http:[ \\t]*$', t) else t.rstrip()+'\\nhttp:\\n  server_port: 80\\n'); "
+                    "p.write_text(t, encoding='utf-8')\"; "
+                    "else "
+                    "if grep -qE '^[[:space:]]*server_port:' \"$CFG\" 2>/dev/null; then "
+                    "sed -i 's/^[[:space:]]*server_port:.*/  server_port: 80/' \"$CFG\"; "
+                    "elif grep -qE '^http:[[:space:]]*$' \"$CFG\" 2>/dev/null; then "
+                    "sed -i '0,/^http:[[:space:]]*$/s//http:\\n  server_port: 80/' \"$CFG\"; "
+                    "else printf '\\nhttp:\\n  server_port: 80\\n' >> \"$CFG\"; fi; "
+                    "fi"
                 )
                 ssh_ok = False
+                ssh_users = [username] if username == "root" else [username, "root"]
                 for ssh_p in (22, 2222):
-                    try:
-                        res_ssh = subprocess.run(
-                            ["sshpass", "-p", password, "ssh", "-p", str(ssh_p), "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=4", f"{username}@{device_ip}", port80_script],
-                            capture_output=True, text=True, timeout=12
-                        )
-                        if res_ssh.returncode == 0:
-                            ssh_ok = True
-                            logs.append(f"Updated HA configuration.yaml server_port -> 80 via SSH port {ssh_p}")
-                            break
-                    except Exception:
-                        pass
-                if ssh_ok:
+                    for ssh_u in ssh_users:
+                        try:
+                            res_ssh = subprocess.run(
+                                [
+                                    "sshpass", "-p", password, "ssh",
+                                    "-p", str(ssh_p),
+                                    "-o", "StrictHostKeyChecking=no",
+                                    "-o", "PreferredAuthentications=password",
+                                    "-o", "PubkeyAuthentication=no",
+                                    "-o", "NumberOfPasswordPrompts=1",
+                                    "-o", "ConnectTimeout=4",
+                                    f"{ssh_u}@{device_ip}",
+                                    port80_sh,
+                                ],
+                                capture_output=True, text=True, timeout=12
+                            )
+                            if res_ssh.returncode == 0:
+                                ssh_ok = True
+                                logs.append(f"Updated HA configuration.yaml server_port -> 80 via SSH {ssh_u}@{device_ip}:{ssh_p}")
+                                break
+                        except Exception:
+                            pass
+                    if ssh_ok:
+                        break
+                if not ssh_ok:
+                    logs.append(f"SSH configuration failed on ports 22/2222 for user(s) {', '.join(ssh_users)}")
+                else:
                     try:
                         crestart = urllib.request.Request(
                             f"http://{device_ip}:{detected_port}/api/services/homeassistant/restart",
@@ -15119,17 +15089,20 @@ PersistentKeepalive = 25
             if active_port != 80:
                 verify_err = f"Gateway remained on port {active_port} and did not verify on default port 80"
             else:
-                try:
-                    v_req = urllib.request.Request(f"http://{device_ip}:80/api/config", headers=auth_hdr)
-                    with urllib.request.urlopen(v_req, timeout=6) as vr:
-                        v_cfg = json.loads(vr.read().decode("utf-8"))
-                    if v_cfg.get("location_name") == rebranded_title:
-                        verified = True
-                        logs.append(f"Verified device live on port 80 with location_name='{rebranded_title}'")
-                    else:
+                for _attempt in range(5):
+                    try:
+                        v_req = urllib.request.Request(f"http://{device_ip}:80/api/config", headers=auth_hdr)
+                        with urllib.request.urlopen(v_req, timeout=6) as vr:
+                            v_cfg = json.loads(vr.read().decode("utf-8"))
+                        if v_cfg.get("location_name") == rebranded_title:
+                            verified = True
+                            logs.append(f"Verified device live on port 80 with location_name='{rebranded_title}'")
+                            break
                         verify_err = f"Verification mismatch: location_name is '{v_cfg.get('location_name')}', expected '{rebranded_title}'"
-                except Exception as vex:
-                    verify_err = f"Post-rebrand check on http://{device_ip}:80 failed: {vex}"
+                        break
+                    except Exception as vex:
+                        verify_err = f"Post-rebrand check on http://{device_ip}:80 failed: {vex}"
+                        time.sleep(1.5)
 
             if not verified:
                 self.send_json(502, {
@@ -15398,7 +15371,7 @@ PersistentKeepalive = 25
             # Gateway Hardware Linking via Serial Number
             req_serial = body.get('serial_number', '').strip().upper()
             assigned_serial_number = ''
-            assigned_mac_address = '4E:5B:1C:0E:EF:8D'
+            assigned_mac_address = ''
 
             with DB_LOCK:
                 conn_dev = get_db_connection()
