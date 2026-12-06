@@ -8,6 +8,9 @@ on:
       - 'desktop_app/**'
       - '.github/workflows/build-desktop.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
@@ -16,16 +19,16 @@ jobs:
         include:
           - os: windows-latest
             artifact_name: GavasahCommandCenter-Windows
-            archive_cmd: Compress-Archive -Path desktop_app/dist/GavasahCommandCenter.exe -DestinationPath GavasahCommandCenter-Windows-x64.zip
-            archive_file: GavasahCommandCenter-Windows-x64.zip
+            dist_file: desktop_app/dist/GavasahCommandCenter.exe
+            archive_cmd: echo "Windows standalone exe ready"
           - os: macos-latest
             artifact_name: GavasahCommandCenter-macOS
-            archive_cmd: zip -r GavasahCommandCenter-macOS.zip desktop_app/dist/GavasahCommandCenter.app
-            archive_file: GavasahCommandCenter-macOS.zip
+            dist_file: desktop_app/dist/GavasahCommandCenter-macOS.zip
+            archive_cmd: cd desktop_app/dist && rm -f GavasahCommandCenter-macOS.zip && zip -r -y GavasahCommandCenter-macOS.zip GavasahCommandCenter.app
           - os: ubuntu-latest
             artifact_name: GavasahCommandCenter-Linux
-            archive_cmd: tar -czf GavasahCommandCenter-Linux-x86_64.tar.gz -C desktop_app/dist GavasahCommandCenter
-            archive_file: GavasahCommandCenter-Linux-x86_64.tar.gz
+            dist_file: desktop_app/dist/GavasahCommandCenter-Linux.tar.gz
+            archive_cmd: rm -f desktop_app/dist/GavasahCommandCenter-Linux.tar.gz && tar -czf desktop_app/dist/GavasahCommandCenter-Linux.tar.gz -C desktop_app/dist GavasahCommandCenter
 
     runs-on: ${{ matrix.os }}
 
@@ -36,29 +39,55 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install Linux WebKitGTK build dependencies
+      - name: Install Linux WebKitGTK & WireGuard build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgirepository1.0-dev libcairo2-dev pkg-config python3-gi gir1.2-webkit2-4.1
+          sudo apt-get install -y libgirepository1.0-dev libcairo2-dev libgtk-3-dev pkg-config gir1.2-webkit2-4.1 wireguard-tools golang-go
+          git clone --depth 1 https://git.zx2c4.com/wireguard-go /tmp/wggo && make -C /tmp/wggo && sudo install -m 755 /tmp/wggo/wireguard-go /usr/local/bin/wireguard-go
+
+      - name: Install macOS WireGuard bundle tools
+        if: runner.os == 'macOS'
+        run: brew install wireguard-tools
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r desktop_app/requirements.txt pyinstaller
-          if [ "${{ runner.os }}" = "Linux" ]; then pip install PyGObject; fi
+          if [ "${{ runner.os }}" = "Linux" ]; then pip install "PyGObject>=3.48,<3.51"; fi
         shell: bash
 
       - name: Run desktop unit tests
         run: python -m unittest discover -s desktop_app/tests -v
 
-      - name: Build desktop binary
+      - name: Build self-contained desktop binary
         run: python desktop_app/build.py
 
-      - name: Package artifact
+      - name: Package final release archive
         run: ${{ matrix.archive_cmd }}
+        shell: bash
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.archive_file }}
+          path: ${{ matrix.dist_file }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish self-contained Win/Mac/Linux installers to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: desktop-latest
+          name: Gavasah Desktop Command Center (All-in-One)
+          prerelease: false
+          files: |
+            release-assets/GavasahCommandCenter.exe
+            release-assets/GavasahCommandCenter-macOS.zip
+            release-assets/GavasahCommandCenter-Linux.tar.gz

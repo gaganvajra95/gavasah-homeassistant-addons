@@ -42,17 +42,17 @@ DESKTOP_RELEASE_CATALOG = {
     'windows': {
         'filename': 'GavasahCommandCenter.exe',
         'title': 'Windows (64-bit Standalone App)',
-        'subtitle': 'Single-file native executable (.exe) — double-click to launch, zero Python required.',
+        'subtitle': 'All-in-one executable (.exe) with bundled WireGuard, Portal & Local LAN Bridge — zero separate installs.',
     },
     'macos': {
         'filename': 'GavasahCommandCenter-macOS.zip',
-        'title': 'macOS (Apple Silicon & Intel)',
-        'subtitle': 'Double-click Gavasah Desktop.command inside the extracted folder (auto-prepares WireGuard & WebView).',
+        'title': 'macOS (Universal Self-Contained App)',
+        'subtitle': 'Self-contained Gavasah Desktop package with WireGuard engine, Portal & Local LAN Bridge included.',
     },
     'linux': {
         'filename': 'GavasahCommandCenter-Linux.tar.gz',
-        'title': 'Linux (Ubuntu / Debian / Fedora)',
-        'subtitle': 'Extract tarball and run ./run-gavasah-desktop.sh (auto-prepares virtual environment & launches UI).',
+        'title': 'Linux (Self-Contained App)',
+        'subtitle': 'Self-contained Gavasah Desktop package with WireGuard engine, Portal & Local LAN Bridge included.',
     },
 }
 PORT = int(os.environ.get('PORT', 3000))
@@ -7413,12 +7413,9 @@ HTML_PAGE = """<!DOCTYPE html>
                     <div style="font-size: 11px; font-weight: 700; color: #94a3b8; margin-bottom: 6px; letter-spacing: 0.4px;">SITE DEVICE IP MAPPING PREVIEW</div>
                     <div id="desk-device-map-list" style="max-height: 150px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 8px; font-size: 11px; font-family: 'JetBrains Mono', monospace; background: #090d16;"></div>
                 </div>
-
-                <div id="desk-wg-prereq-warn" style="display: none; margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.4); color: #fbbf24; font-size: 11.5px;"></div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn-sm" onclick="closeDesktopVpnModal()">Cancel</button>
-                <button type="button" id="desk-modal-install-wg-btn" class="btn-action" style="display: none; background: rgba(245, 158, 11, 0.2); border: 1px solid rgba(245, 158, 11, 0.45); color: #fbbf24;" onclick="installDesktopWireGuard()">⬇ Install WireGuard Driver</button>
                 <button type="button" id="desk-modal-connect-confirm" class="btn-action" style="background: linear-gradient(135deg, #10b981, #059669); color: #fff; font-weight: 700;" onclick="confirmDesktopVpnConnect()">🔌 Connect Now</button>
             </div>
         </div>
@@ -7438,8 +7435,8 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div id="desktop-releases-list" style="display: flex; flex-direction: column; gap: 10px;">
                     <div style="text-align: center; color: #64748b; padding: 18px;">Checking available desktop builds...</div>
                 </div>
-                <div style="margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(148, 163, 184, 0.2); font-size: 11px; color: #94a3b8;">
-                    <b>Tip:</b> Remote LAN tunnels require WireGuard (`WireGuard for Windows` on Windows, `brew install wireguard-tools` on macOS, or `wireguard-tools` on Linux). The desktop app checks this automatically when you click <b>Connect</b>.
+                <div style="margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.3); font-size: 11px; color: #34d399;">
+                    <b>All-in-One Package:</b> WireGuard VPN runtime, UDP multicast relay, full web portal, and Local LAN Bridge are all included inside the app — nothing separate to download or install.
                 </div>
             </div>
             <div class="modal-footer">
@@ -9516,44 +9513,11 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             const defRadio = document.querySelector('input[name="desk-vpn-mode"][value="full_l3"]');
             if (defRadio) defRadio.checked = true;
             onDesktopModeChange();
-
-            const warnEl = document.getElementById('desk-wg-prereq-warn');
-            const instBtn = document.getElementById('desk-modal-install-wg-btn');
-            if (warnEl) warnEl.style.display = 'none';
-            if (instBtn) instBtn.style.display = 'none';
-            try {
-                if (window.pywebview?.api?.check_vpn_prerequisites) {
-                    const pre = await window.pywebview.api.check_vpn_prerequisites();
-                    if (pre && !pre.ready) {
-                        if (warnEl) {
-                            warnEl.textContent = `⚠️ ${pre.install_hint || 'WireGuard client is required on this computer.'}`;
-                            warnEl.style.display = 'block';
-                        }
-                        if (instBtn && pre.can_auto_install) instBtn.style.display = 'inline-flex';
-                    }
-                }
-            } catch (e) {}
             document.getElementById('desktop-vpn-modal').classList.add('active');
         }
 
         function closeDesktopVpnModal() {
             document.getElementById('desktop-vpn-modal').classList.remove('active');
-        }
-
-        async function installDesktopWireGuard() {
-            const btn = document.getElementById('desk-modal-install-wg-btn');
-            if (btn) { btn.disabled = true; btn.textContent = 'Installing WireGuard...'; }
-            try {
-                const res = await window.pywebview.api.install_wireguard();
-                if (res && res.ok) {
-                    showToast('WireGuard installed cleanly! Click Connect Now.', 'success');
-                    openDesktopVpnModal(document.getElementById('desk-modal-client-id').value);
-                } else {
-                    showToast('Install failed: ' + ((res && res.output) || 'Please install WireGuard manually'), 'error');
-                }
-            } finally {
-                if (btn) { btn.disabled = false; btn.textContent = '⬇ Install WireGuard Driver'; }
-            }
         }
 
         async function confirmDesktopVpnConnect() {

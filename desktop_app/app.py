@@ -39,9 +39,6 @@ class DesktopApi:
     def check_vpn_prerequisites(self):
         return self.vpn.check_prerequisites()
 
-    def install_wireguard(self):
-        return self.vpn.install_wireguard()
-
     def connect_vpn(self, vpn_cfg):
         res = self.vpn.connect(vpn_cfg)
         if not res.get("ok"):

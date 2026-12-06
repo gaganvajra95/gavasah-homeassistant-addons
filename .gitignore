@@ -15,4 +15,5 @@ Thumbs.db
 # Desktop Packager Build Artifacts
 desktop_app/build/
 desktop_app/dist/
+desktop_app/vendor/
 desktop_app/*.spec

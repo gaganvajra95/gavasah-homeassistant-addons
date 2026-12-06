@@ -77,6 +77,58 @@ def build_portable_bundles(out_dir=DIST_DIR):
     return mac_zip, linux_tgz
 
 
+def ensure_vendor_wireguard():
+    """Bundle standalone WireGuard runtime binaries directly inside desktop_app/vendor/<platform>/."""
+    if sys.platform == "win32":
+        vdir = os.path.join(HERE, "vendor", "win64")
+        wg_exe = os.path.join(vdir, "wireguard.exe")
+        wg_cli = os.path.join(vdir, "wg.exe")
+        if os.path.isfile(wg_exe) and os.path.isfile(wg_cli):
+            return vdir
+        os.makedirs(vdir, exist_ok=True)
+        import tempfile, urllib.request, shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            # Normalize clean Windows temp path without spaces so msiexec /a extracts cleanly
+            msi_path = os.path.join(tmp, "wg.msi")
+            ext_dir = os.path.join(tmp, "ext")
+            idx_html = urllib.request.urlopen("https://download.wireguard.com/windows-client/", timeout=20).read().decode("utf-8", "ignore")
+            import re
+            vers = sorted(set(re.findall(r"wireguard-amd64-[\d.]+\.msi", idx_html)))
+            msi_name = vers[-1] if vers else "wireguard-amd64-1.1.1.msi"
+            print(f"[+] Downloading official WireGuard Windows runtime ({msi_name}) to bundle...", flush=True)
+            urllib.request.urlretrieve(f"https://download.wireguard.com/windows-client/{msi_name}", msi_path)
+            subprocess.run(["msiexec", "/a", msi_path, "/qn", f"TARGETDIR={ext_dir}"], check=True)
+            for fname in ("wireguard.exe", "wg.exe"):
+                src_f = os.path.join(ext_dir, "WireGuard", fname)
+                if os.path.isfile(src_f):
+                    shutil.copy2(src_f, os.path.join(vdir, fname))
+        assert os.path.isfile(wg_exe), "Failed to bundle wireguard.exe into vendor/win64"
+        return vdir
+
+    if sys.platform == "darwin":
+        vdir = os.path.join(HERE, "vendor", "macos")
+        os.makedirs(vdir, exist_ok=True)
+        import shutil
+        for bname in ("wg", "wireguard-go"):
+            for prefix in ("/opt/homebrew/bin", "/usr/local/bin"):
+                cand = os.path.join(prefix, bname)
+                if os.path.isfile(cand):
+                    shutil.copy2(cand, os.path.join(vdir, bname))
+                    os.chmod(os.path.join(vdir, bname), 0o755)
+                    break
+        return vdir
+
+    vdir = os.path.join(HERE, "vendor", "linux")
+    os.makedirs(vdir, exist_ok=True)
+    import shutil
+    for bname in ("wg", "wireguard-go"):
+        cand = shutil.which(bname)
+        if cand and os.path.isfile(cand):
+            shutil.copy2(cand, os.path.join(vdir, bname))
+            os.chmod(os.path.join(vdir, bname), 0o755)
+    return vdir
+
+
 def ensure_icons():
     png_path = os.path.join(HERE, "icon.png")
     ico_path = os.path.join(HERE, "icon.ico")
@@ -123,6 +175,13 @@ def main():
         "--add-data",
         f"{png_path}{sep}.",
     ]
+    if "--bundles-only" not in sys.argv:
+        vdir = ensure_vendor_wireguard()
+        subplat = "win64" if sys.platform == "win32" else ("macos" if sys.platform == "darwin" else "linux")
+        for bname in os.listdir(vdir):
+            bpath = os.path.join(vdir, bname)
+            if os.path.isfile(bpath):
+                cmd.extend(["--add-binary", f"{bpath}{sep}vendor/{subplat}"])
     if sys.platform == "win32":
         cmd.extend(["--onefile", "--icon", ico_path])
     elif sys.platform == "darwin":
@@ -131,11 +190,13 @@ def main():
         cmd.extend(["--onefile", "--icon", png_path])
 
     cmd.append(app_entry)
-    if "--bundles-only" not in sys.argv:
+    if "--bundles-only" in sys.argv:
+        mac_z, lin_t = build_portable_bundles(DIST_DIR)
+        print(f"[OK] Built portable bundles inside {DIST_DIR}: {os.path.basename(mac_z)}, {os.path.basename(lin_t)}")
+    else:
         print("Running:", " ".join(cmd), flush=True)
         subprocess.run(cmd, check=True)
-    mac_z, lin_t = build_portable_bundles(DIST_DIR)
-    print(f"[OK] Built desktop bundle inside {DIST_DIR} (+ {os.path.basename(mac_z)}, {os.path.basename(lin_t)})")
+        print(f"[OK] Built self-contained desktop binary inside {DIST_DIR}")
 
 
 if __name__ == "__main__":

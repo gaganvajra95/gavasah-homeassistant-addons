@@ -62,11 +62,35 @@ class DesktopRemoteLanTests(unittest.TestCase):
         )
         self.assertIn("Address = 10.42.250.2/32", conf)
         self.assertIn("AllowedIPs = 10.42.0.1/32, 10.42.0.2/32, 10.99.1.0/24", conf)
+        raw_conf = vpn_manager.build_wg_config_text(
+            {
+                "desktop_wg_ip": "10.42.250.2",
+                "server_public_key": "SpiDqVVfDrzrIlfmuDbffXVwQcWC2bb4J5TopI1q6Wk=",
+                "endpoint": "dealer.gavasah.com:51820",
+                "allowed_ips": ["10.42.0.1/32", "10.99.1.0/24"],
+            },
+            mgr._pending_privkey,
+            strip_address=True,
+        )
+        self.assertNotIn("Address =", raw_conf)
+        self.assertEqual(vpn_manager._sanitize_cidrs(["10.42.0.1", "10.99.1.0/24", "bad;rm"]), ["10.42.0.1/32", "10.99.1.0/24"])
 
-        with patch.object(vpn_manager, "_find_wireguard_binaries", return_value={"wireguard": None, "wg_quick": None}):
+        with patch.object(vpn_manager, "_find_wireguard_binaries", return_value={"wireguard": None, "wg_quick": None, "wg": None, "bundled": False}):
             res = mgr.connect({"desktop_wg_ip": "10.42.250.2", "server_public_key": "x", "endpoint": "e:1", "allowed_ips": []})
             self.assertFalse(res["ok"])
-            self.assertTrue(res.get("needs_install"))
+            self.assertIn("Bundled WireGuard", res["error"])
+
+        with open(DS_PATH, "r", encoding="utf-8") as f:
+            ds_src = f.read()
+        self.assertIn("All-in-One Package:", ds_src)
+        self.assertNotIn("brew install wireguard-tools", ds_src)
+        self.assertNotIn("installDesktopWireGuard", ds_src)
+
+        if os.name == "nt":
+            pre_real = mgr.check_prerequisites()
+            if os.path.isfile(os.path.join(DESK_DIR, "vendor", "win64", "wireguard.exe")):
+                self.assertTrue(pre_real["ready"])
+                self.assertTrue(pre_real["bundled"])
 
     def test_03_knx_search_response_ip_rewrite(self):
         # KNXnet/IP SEARCH_RESPONSE (0x0202) carrying HPAI control endpoint 192.168.6.30:3671
