@@ -539,6 +539,565 @@ def check_and_bind_hardware(client_row, sent):
     return False, (bind if bind else None)
 
 UNCLAIMED_CHECKINS = {}
+PENDING_INITIATION_CHALLENGES = {}
+PENDING_CHALLENGE_LOCK = threading.Lock()
+
+
+def _clean_expired_challenges(now_ts=None):
+    now_val = int(now_ts or time.time())
+    stale = [k for k, v in PENDING_INITIATION_CHALLENGES.items() if v.get('expires_at', 0) < now_val]
+    for k in stale:
+        PENDING_INITIATION_CHALLENGES.pop(k, None)
+
+
+def _allocate_gateway_identity():
+    """Allocate serial number, auth_secret, and unused dashboard/ssh ports without writing to DB."""
+    sn = generate_serial_number()
+    auth_secret = secrets.token_hex(16)
+    with DB_LOCK:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        c_ports = cur.execute("SELECT dashboard_port, ssh_port FROM clients").fetchall()
+        g_ports = cur.execute("SELECT dashboard_port, ssh_port FROM gateway_devices").fetchall()
+        conn.close()
+    used_dash = {r['dashboard_port'] for r in c_ports if r['dashboard_port']} | {r['dashboard_port'] for r in g_ports if r['dashboard_port']}
+    used_ssh = {r['ssh_port'] for r in c_ports if r['ssh_port']} | {r['ssh_port'] for r in g_ports if r['ssh_port']}
+    dash_port = 10001
+    while dash_port in used_dash:
+        dash_port += 1
+    ssh_port = 22001
+    while ssh_port in used_ssh:
+        ssh_port += 1
+    return sn, auth_secret, dash_port, ssh_port
+
+
+def _commit_verified_gateway(sn, mac_address, device_ip, device_type, model, rebranded_title, knx_loopback_locked, auth_secret, dash_port, ssh_port):
+    """Persist gateway hardware record only after live HA verification succeeds."""
+    with DB_LOCK:
+        conn = get_db_connection()
+        now = int(time.time())
+        conn.execute(
+            """INSERT OR REPLACE INTO gateway_devices
+            (serial_number, mac_address, device_ip, device_type, model, rebranded_title, knx_loopback_locked, auth_secret, dashboard_port, ssh_port, status, linked_client_id, linked_dealer_id, initiated_at, last_ip)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', NULL, NULL, ?, ?)""",
+            (sn, mac_address, device_ip, device_type, model, rebranded_title, knx_loopback_locked, auth_secret, dash_port, ssh_port, now, device_ip),
+        )
+        conn.commit()
+        conn.close()
+
+
+def _ha_probe_port(ip_addr, port_num, timeout_sec=2.5):
+    try:
+        with socket.create_connection((ip_addr, int(port_num)), timeout=timeout_sec):
+            pass
+        req = urllib.request.Request(f"http://{ip_addr}:{int(port_num)}/api/")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as r:
+                return r.status in (200, 401)
+        except urllib.error.HTTPError as he:
+            return he.code in (200, 401, 403)
+    except Exception:
+        return False
+
+
+def _ha_login_and_get_token(ip_addr, port_num, ha_user, ha_pass):
+    base_url = f"http://{ip_addr}:{int(port_num)}"
+    client_id = f"{base_url}/"
+    req1 = urllib.request.Request(
+        f"{base_url}/auth/login_flow",
+        data=json.dumps({"client_id": client_id, "handler": ["homeassistant", None], "redirect_uri": client_id}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req1, timeout=6) as r1:
+        flow = json.loads(r1.read().decode("utf-8"))
+    flow_id = flow.get("flow_id")
+    if not flow_id:
+        raise RuntimeError("Home Assistant did not return a login flow_id")
+
+    req2 = urllib.request.Request(
+        f"{base_url}/auth/login_flow/{flow_id}",
+        data=json.dumps({"client_id": client_id, "username": ha_user, "password": ha_pass}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req2, timeout=6) as r2:
+        step2 = json.loads(r2.read().decode("utf-8"))
+    if step2.get("type") != "create_entry" or not step2.get("result"):
+        err_msg = (step2.get("description_placeholders") or {}).get("error") or (step2.get("errors") or {}).get("base") or "Invalid username or password"
+        raise PermissionError(err_msg)
+
+    form_data = urllib.parse.urlencode({
+        "grant_type": "authorization_code",
+        "code": step2["result"],
+        "client_id": client_id,
+    }).encode("utf-8")
+    req3 = urllib.request.Request(
+        f"{base_url}/auth/token",
+        data=form_data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req3, timeout=6) as r3:
+        tok_data = json.loads(r3.read().decode("utf-8"))
+    acc = tok_data.get("access_token")
+    if not acc:
+        raise RuntimeError("OAuth token exchange succeeded without access_token")
+    return acc
+
+
+def build_lan_bridge_py(port=8765):
+    """Return cross-platform stdlib Python Local LAN Bridge bound strictly to 127.0.0.1."""
+    return f'''#!/usr/bin/env python3
+"""GAVASAH Local LAN Bridge (127.0.0.1:{port}) - Enables HTTPS dealer portal initiation on any workshop LAN."""
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LISTEN_PORT = int(os.environ.get("GAVASAH_BRIDGE_PORT", {port}))
+ALLOWED_ORIGINS = {{"https://dealer.gavasah.com", "http://localhost:3000", "http://127.0.0.1:3000"}}
+
+
+def _probe_port(ip_addr, port_num, timeout_sec=2.5):
+    try:
+        with socket.create_connection((ip_addr, int(port_num)), timeout=timeout_sec):
+            pass
+        req = urllib.request.Request(f"http://{{ip_addr}}:{{int(port_num)}}/api/")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as r:
+                return r.status in (200, 401)
+        except urllib.error.HTTPError as he:
+            return he.code in (200, 401, 403)
+    except Exception:
+        return False
+
+
+def _ha_login(base_url, username, password):
+    cid = f"{{base_url}}/"
+    r1 = urllib.request.Request(
+        f"{{base_url}}/auth/login_flow",
+        data=json.dumps({{"client_id": cid, "handler": ["homeassistant", None], "redirect_uri": cid}}).encode(),
+        headers={{"Content-Type": "application/json"}},
+        method="POST",
+    )
+    with urllib.request.urlopen(r1, timeout=6) as resp1:
+        flow_id = json.loads(resp1.read().decode()).get("flow_id")
+    if not flow_id:
+        raise RuntimeError("Home Assistant did not return a login flow_id")
+    r2 = urllib.request.Request(
+        f"{{base_url}}/auth/login_flow/{{flow_id}}",
+        data=json.dumps({{"client_id": cid, "username": username, "password": password}}).encode(),
+        headers={{"Content-Type": "application/json"}},
+        method="POST",
+    )
+    with urllib.request.urlopen(r2, timeout=6) as resp2:
+        step2 = json.loads(resp2.read().decode())
+    if step2.get("type") != "create_entry" or not step2.get("result"):
+        err_msg = (step2.get("description_placeholders") or {{}}).get("error") or (step2.get("errors") or {{}}).get("base") or "Invalid username or password"
+        raise PermissionError(err_msg)
+    form = urllib.parse.urlencode({{"grant_type": "authorization_code", "code": step2["result"], "client_id": cid}}).encode()
+    r3 = urllib.request.Request(
+        f"{{base_url}}/auth/token",
+        data=form,
+        headers={{"Content-Type": "application/x-www-form-urlencoded"}},
+        method="POST",
+    )
+    with urllib.request.urlopen(r3, timeout=6) as resp3:
+        tok = json.loads(resp3.read().decode()).get("access_token")
+    if not tok:
+        raise RuntimeError("OAuth token missing access_token")
+    return tok
+
+
+def _resolve_mac(base_url, auth_hdr, device_ip):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{{base_url}}/api/hassio/network/info", headers=auth_hdr), timeout=5) as r:
+            ifaces = json.loads(r.read().decode()).get("data", {{}}).get("interfaces") or []
+        mac = ""
+        for itf in ifaces:
+            m_val = str(itf.get("mac") or "").strip().upper()
+            if m_val and m_val not in ("00:00:00:00:00:00", "UNKNOWN"):
+                mac = m_val
+                if itf.get("primary"):
+                    break
+        if mac:
+            return mac
+    except Exception:
+        pass
+    try:
+        cmd = ["arp", "-a", device_ip] if os.name == "nt" else ["ip", "neigh", "show", device_ip]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout or ""
+        m = re.search(r"([0-9a-fA-F]{{2}}[:-]){{5}}[0-9a-fA-F]{{2}}", out)
+        if m:
+            return m.group(0).replace("-", ":").upper()
+    except Exception:
+        pass
+    return ""
+
+
+def execute_lan_initiation(body):
+    ip = str(body.get("device_ip") or "").strip()
+    user = str(body.get("username") or "").strip()
+    pwd = str(body.get("password") or "").strip()
+    title = str(body.get("title") or "GAVASAH Smart Gateway").strip()
+    device_type = str(body.get("device_type") or "standard").strip()
+    sn = str(body.get("serial_number") or "").strip()
+    auth_secret = str(body.get("auth_secret") or "").strip()
+    dash_port = int(body.get("dashboard_port") or 10001)
+    ssh_port = int(body.get("ssh_port") or 22001)
+    hub_host = str(body.get("hub_host") or "dealer.gavasah.com").strip()
+    hub_ssh_port = int(body.get("hub_ssh_port") or 2222)
+    logs = []
+    if not ip or not user or not pwd or not sn or not auth_secret:
+        return 400, {{"ok": False, "failed_step": "probe", "step_error": "Missing parameters", "error": "Missing initiation parameters", "logs": logs}}
+
+    detected_port = None
+    for cand in (80, 8123):
+        if _probe_port(ip, cand):
+            detected_port = cand
+            break
+    if not detected_port:
+        return 502, {{
+            "ok": False, "unreachable": True, "failed_step": "probe", "step_error": "Unreachable on LAN",
+            "logs": logs + [f"[LAN Bridge] Probe failed: {{ip}} did not respond on port 80 or 8123"],
+            "error": f"Device {{ip}} is not reachable on this LAN (ports 80 / 8123).",
+        }}
+    base_url = f"http://{{ip}}:{{detected_port}}"
+    logs.append(f"[LAN Bridge] Reachability OK: {{base_url}}")
+
+    try:
+        tok = _ha_login(base_url, user, pwd)
+    except Exception as ex:
+        return 401, {{
+            "ok": False, "failed_step": "probe", "step_error": "Login failed",
+            "logs": logs + [f"[LAN Bridge] Login failed on {{base_url}}: {{ex}}"],
+            "error": f"Unable to log in to {{base_url}}: {{ex}}",
+        }}
+    logs.append(f"[LAN Bridge] Authentication OK as '{{user}}'")
+    hdr = {{"Authorization": f"Bearer {{tok}}", "Content-Type": "application/json"}}
+    mac = _resolve_mac(base_url, hdr, ip)
+    logs.append(f"[LAN Bridge] Hardware MAC: {{mac or 'not exposed'}}")
+
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"{{base_url}}/api/config/core/update", data=json.dumps({{"location_name": title}}).encode(), headers=hdr, method="POST"), timeout=8).read()
+        logs.append(f"[LAN Bridge] Updated Core location_name -> '{{title}}'")
+    except Exception as ex:
+        return 502, {{"ok": False, "failed_step": "rebrand", "step_error": "Rebrand failed", "logs": logs + [f"[LAN Bridge] Core update error: {{ex}}"], "error": f"Failed to rebrand {{base_url}}: {{ex}}"}}
+
+    addon_configured = False
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{{base_url}}/api/hassio/addons", headers=hdr), timeout=6) as ar:
+            addons = json.loads(ar.read().decode()).get("data", {{}}).get("addons", [])
+        ga = next((a for a in addons if "gavasah-cloud-agent" in str(a.get("slug", "")).lower()), None)
+        if ga and ga.get("slug"):
+            gslug = ga["slug"]
+            opts = {{
+                "options": {{
+                    "client_id": "factory-unclaimed",
+                    "serial_number": sn,
+                    "auth_key": auth_secret,
+                    "remote_dashboard_port": dash_port,
+                    "remote_ssh_port": ssh_port,
+                    "hub_host": hub_host,
+                    "hub_ssh_port": hub_ssh_port,
+                    "knx_gateway_ip": "127.0.0.1" if device_type == "knx_ip" else "",
+                    "knx_gateway_port": 3671,
+                }}
+            }}
+            urllib.request.urlopen(urllib.request.Request(f"{{base_url}}/api/hassio/addons/{{gslug}}/options", data=json.dumps(opts).encode(), headers=hdr, method="POST"), timeout=8).read()
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"{{base_url}}/api/hassio/addons/{{gslug}}/restart", data=b"{{}}", headers=hdr, method="POST"), timeout=8).read()
+            except Exception:
+                pass
+            addon_configured = True
+            logs.append(f"[LAN Bridge] Configured Gavasah add-on '{{gslug}}' with SN {{sn}}")
+    except Exception as ad_ex:
+        logs.append(f"[LAN Bridge] Add-on options notice: {{ad_ex}}")
+
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{{base_url}}/api/config", headers=hdr), timeout=6) as vr:
+            v_name = json.loads(vr.read().decode()).get("location_name", "")
+        if v_name != title:
+            return 502, {{"ok": False, "failed_step": "rebrand", "step_error": "Verification mismatch", "logs": logs + [f"[LAN Bridge] Verification mismatch: got '{{v_name}}', expected '{{title}}'"], "error": f"Location mismatch after rebrand: '{{v_name}}'"}}
+        logs.append(f"[LAN Bridge] Verified live on port {{detected_port}}: location_name='{{v_name}}'")
+    except Exception as vex:
+        return 502, {{"ok": False, "failed_step": "rebrand", "step_error": "Verification failed", "logs": logs + [f"[LAN Bridge] Verify failed: {{vex}}"], "error": f"Post-rebrand check failed: {{vex}}"}}
+
+    return 200, {{
+        "ok": True,
+        "verified": True,
+        "via": "lan_bridge",
+        "detected_port": detected_port,
+        "active_port": detected_port,
+        "mac_address": mac,
+        "addon_configured": addon_configured,
+        "verified_location_name": title,
+        "logs": logs,
+    }}
+
+
+class BridgeHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _cors_headers(self):
+        orig = (self.headers.get("Origin") or "").strip()
+        if orig in ALLOWED_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", orig)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def _reply(self, code, obj):
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self._cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors_headers()
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._reply(200, {{"ok": True, "bridge": "gavasah-lan-bridge", "port": LISTEN_PORT, "platform": sys.platform}})
+            return
+        self._reply(404, {{"error": "Not found"}})
+
+    def do_POST(self):
+        orig = (self.headers.get("Origin") or "").strip()
+        if orig and orig not in ALLOWED_ORIGINS:
+            self._reply(403, {{"ok": False, "error": f"Origin not allowed: {{orig}}"}})
+            return
+        if self.path == "/initiate":
+            ln = int(self.headers.get("Content-Length", "0") or 0)
+            body = json.loads(self.rfile.read(ln).decode("utf-8") or "{{}}")
+            code, res = execute_lan_initiation(body)
+            self._reply(code, res)
+            return
+        self._reply(404, {{"error": "Not found"}})
+
+
+if __name__ == "__main__":
+    srv = ThreadingHTTPServer(("127.0.0.1", LISTEN_PORT), BridgeHandler)
+    print(f"[*] GAVASAH Local LAN Bridge active at http://127.0.0.1:{{LISTEN_PORT}} (Keep open while initiating gateways on any LAN)", flush=True)
+    srv.serve_forever()
+'''
+
+
+def build_lan_bridge_cmd(port=8765):
+    """Return zero-dependency Windows .cmd + PowerShell .NET HttpListener bridge."""
+    return f'''@echo off
+setlocal
+title GAVASAH Local LAN Bridge (127.0.0.1:{port})
+set "GAVASAH_CMD=%~f0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$m = '#__GAVASAH_' + 'PS_START__'; $parts = [IO.File]::ReadAllText($env:GAVASAH_CMD) -split [regex]::Escape($m), 2; if ($parts.Length -lt 2) {{ Write-Error 'Missing script body'; exit 1 }}; Invoke-Expression $parts[1]"
+pause
+exit /b
+#__GAVASAH_PS_START__
+$ErrorActionPreference = 'Stop'
+$Port = if ($env:GAVASAH_BRIDGE_PORT) {{ [int]$env:GAVASAH_BRIDGE_PORT }} else {{ {port} }}
+$AllowedOrigins = @('https://dealer.gavasah.com', 'http://localhost:3000', 'http://127.0.0.1:3000')
+$Listener = New-Object System.Net.HttpListener
+$Listener.Prefixes.Add("http://127.0.0.1:$Port/")
+$Listener.Start()
+Write-Host "[*] GAVASAH Local LAN Bridge listening at http://127.0.0.1:$Port" -ForegroundColor Cyan
+Write-Host "[*] Keep this window open while initiating/rebranding gateways from https://dealer.gavasah.com on any LAN." -ForegroundColor Gray
+
+function Send-BridgeJson($Ctx, $Code, $Obj, $Orig) {{
+    $Json = ($Obj | ConvertTo-Json -Depth 8 -Compress)
+    $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Json)
+    $Ctx.Response.StatusCode = $Code
+    $Ctx.Response.ContentType = 'application/json; charset=utf-8'
+    if ($Orig -and ($AllowedOrigins -contains $Orig)) {{
+        $Ctx.Response.Headers.Set('Access-Control-Allow-Origin', $Orig)
+        $Ctx.Response.Headers.Set('Vary', 'Origin')
+    }}
+    $Ctx.Response.Headers.Set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+    $Ctx.Response.Headers.Set('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+    $Ctx.Response.Headers.Set('Access-Control-Allow-Private-Network', 'true')
+    $Ctx.Response.ContentLength64 = $Bytes.Length
+    $Ctx.Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
+    $Ctx.Response.Close()
+}}
+
+function Probe-HaPort($Ip, $CandPort) {{
+    try {{
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $ar = $tcp.BeginConnect($Ip, $CandPort, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(2200, $false)) {{ $tcp.Close(); return $false }}
+        $tcp.EndConnect($ar); $tcp.Close()
+    }} catch {{ return $false }}
+    try {{
+        $resp = Invoke-WebRequest -Uri "http://${{Ip}}:${{CandPort}}/api/" -TimeoutSec 3 -UseBasicParsing
+        return ($resp.StatusCode -in 200, 401)
+    }} catch [System.Net.WebException] {{
+        if ($_.Exception.Response) {{
+            $sc = [int]$_.Exception.Response.StatusCode
+            return ($sc -in 200, 401, 403)
+        }}
+        return $false
+    }} catch {{ return $false }}
+}}
+
+function Invoke-LanInitiation($B) {{
+    $Ip = "$($B.device_ip)".Trim()
+    $User = "$($B.username)".Trim()
+    $Pwd = "$($B.password)".Trim()
+    $Title = "$($B.title)".Trim()
+    $DType = "$($B.device_type)".Trim()
+    $Sn = "$($B.serial_number)".Trim()
+    $Sec = "$($B.auth_secret)".Trim()
+    $DashP = if ($B.dashboard_port) {{ [int]$B.dashboard_port }} else {{ 10001 }}
+    $SshP = if ($B.ssh_port) {{ [int]$B.ssh_port }} else {{ 22001 }}
+    $HubH = if ($B.hub_host) {{ "$($B.hub_host)" }} else {{ 'dealer.gavasah.com' }}
+    $HubP = if ($B.hub_ssh_port) {{ [int]$B.hub_ssh_port }} else {{ 2222 }}
+    $Logs = [System.Collections.ArrayList]::new()
+
+    if (-not $Ip -or -not $User -or -not $Pwd -or -not $Sn -or -not $Sec) {{
+        return @(400, @{{ ok=$false; failed_step='probe'; step_error='Missing parameters'; error='Missing initiation fields'; logs=@() }})
+    }}
+    $DetectedPort = $null
+    foreach ($cp in @(80, 8123)) {{
+        if (Probe-HaPort $Ip $cp) {{ $DetectedPort = $cp; break }}
+    }}
+    if (-not $DetectedPort) {{
+        [void]$Logs.Add("[LAN Bridge] Probe failed: $Ip did not respond on port 80 or 8123")
+        return @(502, @{{ ok=$false; unreachable=$true; failed_step='probe'; step_error='Unreachable on LAN'; error="Device $Ip is not reachable on this LAN (ports 80 / 8123)."; logs=@($Logs) }})
+    }}
+    $Base = "http://${{Ip}}:${{DetectedPort}}"
+    $Cid = "$Base/"
+    [void]$Logs.Add("[LAN Bridge] Reachability OK: $Base")
+
+    try {{
+        $f1 = Invoke-RestMethod -Method Post -Uri "$Base/auth/login_flow" -ContentType 'application/json' -TimeoutSec 6 -Body (@{{ client_id=$Cid; handler=@('homeassistant',$null); redirect_uri=$Cid }} | ConvertTo-Json -Compress)
+        if (-not $f1.flow_id) {{ throw 'Missing flow_id' }}
+        $f2 = Invoke-RestMethod -Method Post -Uri "$Base/auth/login_flow/$($f1.flow_id)" -ContentType 'application/json' -TimeoutSec 6 -Body (@{{ client_id=$Cid; username=$User; password=$Pwd }} | ConvertTo-Json -Compress)
+        if ($f2.type -ne 'create_entry' -or -not $f2.result) {{ throw 'Invalid username or password' }}
+        $tokObj = Invoke-RestMethod -Method Post -Uri "$Base/auth/token" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 6 -Body "grant_type=authorization_code&code=$([uri]::EscapeDataString($f2.result))&client_id=$([uri]::EscapeDataString($Cid))"
+        $Tok = "$($tokObj.access_token)"
+        if (-not $Tok) {{ throw 'Missing access_token' }}
+    }} catch {{
+        [void]$Logs.Add("[LAN Bridge] Login failed on ${{Base}}: $($_.Exception.Message)")
+        return @(401, @{{ ok=$false; failed_step='probe'; step_error='Login failed'; error="Unable to log in to ${{Base}}: $($_.Exception.Message)"; logs=@($Logs) }})
+    }}
+    [void]$Logs.Add("[LAN Bridge] Authentication OK as '$User'")
+    $Hdr = @{{ Authorization = "Bearer $Tok" }}
+
+    $Mac = ''
+    try {{
+        $ni = Invoke-RestMethod -Method Get -Uri "$Base/api/hassio/network/info" -Headers $Hdr -TimeoutSec 5
+        foreach ($itf in $ni.data.interfaces) {{
+            $mv = "$($itf.mac)".Trim().ToUpper()
+            if ($mv -and $mv -ne '00:00:00:00:00:00' -and $mv -ne 'UNKNOWN') {{
+                $Mac = $mv
+                if ($itf.primary) {{ break }}
+            }}
+        }}
+    }} catch {{}}
+    if (-not $Mac) {{
+        try {{
+            $arpTxt = (arp -a $Ip 2>$null | Out-String)
+            if ($arpTxt -match '([0-9a-fA-F]{{2}}[-:]){{5}}[0-9a-fA-F]{{2}}') {{
+                $Mac = $Matches[0].Replace('-', ':').ToUpper()
+            }}
+        }} catch {{}}
+    }}
+    [void]$Logs.Add("[LAN Bridge] Hardware MAC: $(if ($Mac) {{ $Mac }} else {{ 'not exposed' }})")
+
+    try {{
+        [void](Invoke-RestMethod -Method Post -Uri "$Base/api/config/core/update" -Headers $Hdr -ContentType 'application/json' -TimeoutSec 8 -Body (@{{ location_name = $Title }} | ConvertTo-Json -Compress))
+        [void]$Logs.Add("[LAN Bridge] Updated Core location_name -> '$Title'")
+    }} catch {{
+        [void]$Logs.Add("[LAN Bridge] Core update error: $($_.Exception.Message)")
+        return @(502, @{{ ok=$false; failed_step='rebrand'; step_error='Rebrand failed'; error="Failed to rebrand ${{Base}}: $($_.Exception.Message)"; logs=@($Logs) }})
+    }}
+
+    $AddonOk = $false
+    try {{
+        $ads = Invoke-RestMethod -Method Get -Uri "$Base/api/hassio/addons" -Headers $Hdr -TimeoutSec 6
+        $ga = $ads.data.addons | Where-Object {{ "$($_.slug)".ToLower() -like '*gavasah-cloud-agent*' }} | Select-Object -First 1
+        if ($ga -and $ga.slug) {{
+            $gslug = $ga.slug
+            $knxIp = if ($DType -eq 'knx_ip') {{ '127.0.0.1' }} else {{ '' }}
+            $optBody = @{{ options = @{{ client_id='factory-unclaimed'; serial_number=$Sn; auth_key=$Sec; remote_dashboard_port=$DashP; remote_ssh_port=$SshP; hub_host=$HubH; hub_ssh_port=$HubP; knx_gateway_ip=$knxIp; knx_gateway_port=3671 }} }} | ConvertTo-Json -Depth 4 -Compress
+            [void](Invoke-RestMethod -Method Post -Uri "$Base/api/hassio/addons/$gslug/options" -Headers $Hdr -ContentType 'application/json' -TimeoutSec 8 -Body $optBody)
+            try {{ [void](Invoke-RestMethod -Method Post -Uri "$Base/api/hassio/addons/$gslug/restart" -Headers $Hdr -ContentType 'application/json' -TimeoutSec 8 -Body '{{}}') }} catch {{}}
+            $AddonOk = $true
+            [void]$Logs.Add("[LAN Bridge] Configured Gavasah add-on '$gslug' with SN $Sn")
+        }}
+    }} catch {{
+        [void]$Logs.Add("[LAN Bridge] Add-on options notice: $($_.Exception.Message)")
+    }}
+
+    try {{
+        $cfg = Invoke-RestMethod -Method Get -Uri "$Base/api/config" -Headers $Hdr -TimeoutSec 6
+        $vName = "$($cfg.location_name)"
+        if ($vName -ne $Title) {{
+            [void]$Logs.Add("[LAN Bridge] Verification mismatch: got '$vName', expected '$Title'")
+            return @(502, @{{ ok=$false; failed_step='rebrand'; step_error='Verification mismatch'; error="Location mismatch: $vName"; logs=@($Logs) }})
+        }}
+        [void]$Logs.Add("[LAN Bridge] Verified live on port ${{DetectedPort}}: location_name='$vName'")
+    }} catch {{
+        [void]$Logs.Add("[LAN Bridge] Verify failed: $($_.Exception.Message)")
+        return @(502, @{{ ok=$false; failed_step='rebrand'; step_error='Verification failed'; error="Post-rebrand verify failed: $($_.Exception.Message)"; logs=@($Logs) }})
+    }}
+
+    return @(200, @{{ ok=$true; verified=$true; via='lan_bridge'; detected_port=$DetectedPort; active_port=$DetectedPort; mac_address=$Mac; addon_configured=$AddonOk; verified_location_name=$Title; logs=@($Logs) }})
+}}
+
+while ($Listener.IsListening) {{
+    $ctx = $Listener.GetContext()
+    $orig = $ctx.Request.Headers['Origin']
+    try {{
+        if ($ctx.Request.HttpMethod -eq 'OPTIONS') {{
+            if ($orig -and ($AllowedOrigins -contains $orig)) {{
+                $ctx.Response.Headers.Set('Access-Control-Allow-Origin', $orig)
+                $ctx.Response.Headers.Set('Vary', 'Origin')
+            }}
+            $ctx.Response.Headers.Set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+            $ctx.Response.Headers.Set('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+            $ctx.Response.Headers.Set('Access-Control-Allow-Private-Network', 'true')
+            $ctx.Response.StatusCode = 204
+            $ctx.Response.Close()
+            continue
+        }}
+        if ($orig -and ($AllowedOrigins -notcontains $orig)) {{
+            Send-BridgeJson $ctx 403 @{{ ok=$false; error="Origin not allowed: $orig" }} $orig
+            continue
+        }}
+        if ($ctx.Request.HttpMethod -eq 'GET' -and $ctx.Request.Url.AbsolutePath -eq '/health') {{
+            Send-BridgeJson $ctx 200 @{{ ok=$true; bridge='gavasah-lan-bridge'; port=$Port; platform='windows' }} $orig
+            continue
+        }}
+        if ($ctx.Request.HttpMethod -eq 'POST' -and $ctx.Request.Url.AbsolutePath -eq '/initiate') {{
+            $sr = New-Object System.IO.StreamReader($ctx.Request.InputStream, [System.Text.Encoding]::UTF8)
+            $raw = $sr.ReadToEnd()
+            $sr.Close()
+            $obj = $raw | ConvertFrom-Json
+            $res = Invoke-LanInitiation $obj
+            Send-BridgeJson $ctx $res[0] $res[1] $orig
+            continue
+        }}
+        Send-BridgeJson $ctx 404 @{{ error='Not found' }} $orig
+    }} catch {{
+        try {{ Send-BridgeJson $ctx 500 @{{ ok=$false; error=$_.Exception.Message }} $orig }} catch {{}}
+    }}
+}}
+'''
+
 
 class KnxAlgProxyManager:
     """
@@ -5343,8 +5902,8 @@ HTML_PAGE = """<!DOCTYPE html>
 
                             <div class="form-group" style="margin: 0;">
                                 <label class="form-label">HOME ASSISTANT PORT (AUTO)</label>
-                                <input type="text" id="init-knx-device-port" class="form-input" value="Auto (8123 / 80 → 80)" readonly style="font-family: 'JetBrains Mono', monospace; color: #38bdf8; opacity: 0.9;">
-                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Auto-checks ports 8123 or 80 and sets default port to 80.</div>
+                                <input type="text" id="init-knx-device-port" class="form-input" value="Auto (80 / 8123)" readonly style="font-family: 'JetBrains Mono', monospace; color: #38bdf8; opacity: 0.9;">
+                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Auto-checks ports 80 or 8123 on server LAN, tunnel, or remote LAN bridge.</div>
                             </div>
 
                             <div class="form-group" style="margin: 0;">
@@ -5370,6 +5929,19 @@ HTML_PAGE = """<!DOCTYPE html>
                                 <button type="button" id="btn-initiate-knx-gateway" class="btn-action" style="background: linear-gradient(135deg, #00f0ff 0%, #3b82f6 100%); color: #000; font-weight: 700; padding: 10px 22px; font-size: 13px;" onclick="runGatewayInitiation('knx_ip')">
                                     ⚡ Initiate & Rebrand KNX-IP Gateway
                                 </button>
+                            </div>
+                        </div>
+
+                        <!-- Remote LAN Companion Bridge Bar -->
+                        <div class="lan-bridge-bar" style="margin-top: 14px; padding: 10px 14px; border-radius: 8px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(56, 189, 248, 0.2); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+                            <div style="font-size: 11.5px; color: #cbd5e1; display: flex; align-items: center; gap: 8px;">
+                                <span id="knx-lan-bridge-badge" style="font-weight: 700; color: #94a3b8;">⚪ Checking Local LAN Bridge (127.0.0.1:8765)...</span>
+                                <span style="color: #64748b;">Run on your laptop when initiating a device on a different LAN from the server.</span>
+                            </div>
+                            <div style="display: flex; gap: 8px; align-items: center;">
+                                <button type="button" class="btn-action" style="padding: 5px 10px; font-size: 11px; background: rgba(0, 240, 255, 0.12); border: 1px solid rgba(0, 240, 255, 0.3); color: #00f0ff;" onclick="downloadLanBridge('cmd')">⬇ Windows Bridge (.cmd)</button>
+                                <button type="button" class="btn-action" style="padding: 5px 10px; font-size: 11px; background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.25); color: #cbd5e1;" onclick="downloadLanBridge('py')">⬇ Python Bridge (.py)</button>
+                                <button type="button" class="btn-action" style="padding: 5px 10px; font-size: 11px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); color: #94a3b8;" onclick="checkLanBridgeHealth()">↻</button>
                             </div>
                         </div>
 
@@ -5478,8 +6050,8 @@ HTML_PAGE = """<!DOCTYPE html>
 
                             <div class="form-group" style="margin: 0;">
                                 <label class="form-label">HOME ASSISTANT PORT (AUTO)</label>
-                                <input type="text" id="init-std-device-port" class="form-input" value="Auto (8123 / 80 → 80)" readonly style="font-family: 'JetBrains Mono', monospace; color: #34d399; opacity: 0.9;">
-                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Auto-checks ports 8123 or 80 and sets default port to 80.</div>
+                                <input type="text" id="init-std-device-port" class="form-input" value="Auto (80 / 8123)" readonly style="font-family: 'JetBrains Mono', monospace; color: #34d399; opacity: 0.9;">
+                                <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Auto-checks ports 80 or 8123 on server LAN, tunnel, or remote LAN bridge.</div>
                             </div>
 
                             <div class="form-group" style="margin: 0;">
@@ -5505,6 +6077,19 @@ HTML_PAGE = """<!DOCTYPE html>
                                 <button type="button" id="btn-initiate-std-gateway" class="btn-action" style="background: linear-gradient(135deg, #10b981 0%, #059669 100%); color: #fff; font-weight: 700; padding: 10px 22px; font-size: 13px;" onclick="runGatewayInitiation('standard')">
                                     🚀 Initiate Standard Gateway
                                 </button>
+                            </div>
+                        </div>
+
+                        <!-- Remote LAN Companion Bridge Bar -->
+                        <div class="lan-bridge-bar" style="margin-top: 14px; padding: 10px 14px; border-radius: 8px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(16, 185, 129, 0.2); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+                            <div style="font-size: 11.5px; color: #cbd5e1; display: flex; align-items: center; gap: 8px;">
+                                <span id="std-lan-bridge-badge" style="font-weight: 700; color: #94a3b8;">⚪ Checking Local LAN Bridge (127.0.0.1:8765)...</span>
+                                <span style="color: #64748b;">Run on your laptop when initiating a device on a different LAN from the server.</span>
+                            </div>
+                            <div style="display: flex; gap: 8px; align-items: center;">
+                                <button type="button" class="btn-action" style="padding: 5px 10px; font-size: 11px; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.3); color: #34d399;" onclick="downloadLanBridge('cmd')">⬇ Windows Bridge (.cmd)</button>
+                                <button type="button" class="btn-action" style="padding: 5px 10px; font-size: 11px; background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.25); color: #cbd5e1;" onclick="downloadLanBridge('py')">⬇ Python Bridge (.py)</button>
+                                <button type="button" class="btn-action" style="padding: 5px 10px; font-size: 11px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); color: #94a3b8;" onclick="checkLanBridgeHealth()">↻</button>
                             </div>
                         </div>
 
@@ -6970,6 +7555,9 @@ HTML_PAGE = """<!DOCTYPE html>
                 loadCopilotProposals();
                 loadCopilotHistory();
                 loadCopilotAutonomy();
+            } else if (tabId === 'initiate-knx-gateway' || tabId === 'initiate-gateway') {
+                fetchInitiatedGateways();
+                checkLanBridgeHealth();
             }
         }
 
@@ -8299,6 +8887,70 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             }
         }
 
+        let lanBridgeCheckTimer = null;
+
+        async function checkLanBridgeHealth() {
+            let online = false;
+            try {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 900);
+                const r = await fetch('http://127.0.0.1:8765/health', { signal: ctrl.signal });
+                clearTimeout(timer);
+                if (r.ok) {
+                    const d = await r.json();
+                    online = Boolean(d && d.ok);
+                }
+            } catch (e) {}
+
+            ['knx-lan-bridge-badge', 'std-lan-bridge-badge'].forEach(id => {
+                const el = document.getElementById(id);
+                if (!el) return;
+                if (online) {
+                    el.textContent = '🟢 LAN Bridge Connected (127.0.0.1:8765)';
+                    el.style.color = '#10b981';
+                } else {
+                    el.textContent = '⚪ Local LAN Bridge Offline (Optional for remote LANs)';
+                    el.style.color = '#94a3b8';
+                }
+            });
+
+            if (!online && currentUser && currentUser.role === 'manufacturer' &&
+                (activeTab === 'initiate-knx-gateway' || activeTab === 'initiate-gateway')) {
+                if (!lanBridgeCheckTimer) {
+                    lanBridgeCheckTimer = setTimeout(() => {
+                        lanBridgeCheckTimer = null;
+                        checkLanBridgeHealth();
+                    }, 3500);
+                }
+            }
+            return online;
+        }
+
+        async function downloadLanBridge(ext) {
+            const kind = (ext === 'py') ? 'py' : 'cmd';
+            try {
+                const res = await apiFetch(`/api/manufacturer/lan_bridge.${kind}`);
+                if (!res.ok) throw new Error('Download failed');
+                const blob = await res.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `gavasah-lan-bridge.${kind}`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 5000);
+                showToast(`Downloaded gavasah-lan-bridge.${kind}. Run it on your laptop to connect any local LAN.`, 'success');
+                checkLanBridgeHealth();
+            } catch (e) {
+                showToast('Bridge download failed: ' + e.message, 'error');
+            }
+        }
+
+        function isPrivateLanIp(ip) {
+            return /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(String(ip || '').trim());
+        }
+
         async function runGatewayInitiation(type) {
             const isKnx = (type === 'knx_ip');
             const ipId = isKnx ? 'init-knx-device-ip' : 'init-std-device-ip';
@@ -8352,16 +9004,74 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
             const defaultModel = isKnx ? 'GAVASAH-KNX-IP-01' : 'GAVASAH-GW';
             const defaultTitle = isKnx ? 'GAVASAH KNX IP Router' : 'GAVASAH Smart Gateway';
 
-            try {
-                if (trackerTitle) trackerTitle.innerText = `Step 1/${isKnx ? '5' : '4'}: Checking device reachability (ports 8123 / 80) & verifying login...`;
-                setStep(prefix, 'probe', 'Checking ports 8123/80...', null);
-                setStep(prefix, 'rebrand', 'Waiting...', null);
-                if (isKnx) setStep(prefix, 'knx', 'Waiting...', null);
-                setStep(prefix, 'register', 'Waiting until verified...', null);
-                setStep(prefix, 'addon', 'Waiting...', null);
+            const runViaLanBridge = async () => {
+                appendLog(`Preparing verified initiation challenge on dealer.gavasah.com...`);
+                const prepRes = await apiFetch('/api/manufacturer/prepare_initiation', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ device_ip: ip, device_type: type, model: defaultModel, title: defaultTitle })
+                });
+                const prep = await prepRes.json();
+                if (!prepRes.ok || !prep.ok) {
+                    throw new Error(prep.error || 'Failed to prepare initiation challenge');
+                }
 
-                appendLog(`Testing reachability on ${ip} (ports 8123, 80) & authenticating user '${username}'...`);
+                appendLog(`Executing real LAN probe & rebrand on ${ip} via Local LAN Bridge (127.0.0.1:8765)...`);
+                const brRes = await fetch('http://127.0.0.1:8765/initiate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        device_ip: ip,
+                        username: username,
+                        password: password,
+                        device_type: type,
+                        model: defaultModel,
+                        title: defaultTitle,
+                        serial_number: prep.serial_number,
+                        auth_secret: prep.auth_secret,
+                        dashboard_port: prep.dashboard_port,
+                        ssh_port: prep.ssh_port,
+                        hub_host: prep.hub_host,
+                        hub_ssh_port: prep.hub_ssh_port
+                    })
+                });
+                const br = await brRes.json();
+                if (Array.isArray(br.logs)) br.logs.forEach(l => appendLog(l));
+                if (!brRes.ok || !br.ok || !br.verified) {
+                    const errObj = new Error(br.error || 'LAN Bridge initiation failed');
+                    errObj.unreachable = Boolean(br.unreachable);
+                    errObj.failed_step = br.failed_step || 'probe';
+                    errObj.step_error = br.step_error || 'Failed';
+                    throw errObj;
+                }
 
+                appendLog(`Submitting live verification proof to dealer.gavasah.com to save SN ${prep.serial_number}...`);
+                const comRes = await apiFetch('/api/manufacturer/commit_initiation', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        challenge_id: prep.challenge_id,
+                        device_ip: ip,
+                        verified: true,
+                        verified_location_name: br.verified_location_name,
+                        detected_port: br.detected_port,
+                        active_port: br.active_port,
+                        mac_address: br.mac_address || '',
+                        addon_configured: Boolean(br.addon_configured)
+                    })
+                });
+                const com = await comRes.json();
+                if (!comRes.ok || !com.ok) {
+                    const errObj = new Error(com.error || 'Failed to commit verified gateway to database');
+                    errObj.failed_step = com.failed_step || 'register';
+                    errObj.step_error = com.step_error || 'Save blocked';
+                    throw errObj;
+                }
+                return com;
+            };
+
+            const runViaServer = async () => {
+                appendLog(`Testing server-side reachability (direct / active tunnel) for ${ip} (ports 80 / 8123)...`);
                 const initRes = await apiFetch('/api/manufacturer/initiate_gateway', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -8374,23 +9084,61 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                         title: defaultTitle
                     })
                 });
-
                 const initData = await initRes.json();
-                if (Array.isArray(initData.logs)) {
-                    initData.logs.forEach(l => appendLog(l));
-                }
-
+                if (Array.isArray(initData.logs)) initData.logs.forEach(l => appendLog(l));
                 if (!initRes.ok || !initData.ok) {
-                    const failStage = initData.failed_step || 'probe';
-                    setStep(prefix, failStage, initData.step_error || 'Failed', false);
-                    throw new Error(initData.error || 'Device verification or initiation failed (not added to database)');
+                    const errObj = new Error(initData.error || 'Device verification or initiation failed (not added to database)');
+                    errObj.unreachable = Boolean(initData.unreachable);
+                    errObj.failed_step = initData.failed_step || 'probe';
+                    errObj.step_error = initData.step_error || 'Failed';
+                    throw errObj;
+                }
+                return initData;
+            };
+
+            try {
+                if (trackerTitle) trackerTitle.innerText = `Step 1/${isKnx ? '5' : '4'}: Checking device reachability (ports 80 / 8123) & verifying login...`;
+                setStep(prefix, 'probe', 'Checking ports 80/8123...', null);
+                setStep(prefix, 'rebrand', 'Waiting...', null);
+                if (isKnx) setStep(prefix, 'knx', 'Waiting...', null);
+                setStep(prefix, 'register', 'Waiting until verified...', null);
+                setStep(prefix, 'addon', 'Waiting...', null);
+
+                const bridgeOnline = await checkLanBridgeHealth();
+                let initData = null;
+
+                if (bridgeOnline && isPrivateLanIp(ip)) {
+                    try {
+                        initData = await runViaLanBridge();
+                    } catch (bErr) {
+                        if (bErr.unreachable) {
+                            appendLog(`Device ${ip} not on laptop LAN — trying CT 150 direct / active tunnel...`);
+                            initData = await runViaServer();
+                        } else {
+                            throw bErr;
+                        }
+                    }
+                } else {
+                    try {
+                        initData = await runViaServer();
+                    } catch (sErr) {
+                        if (sErr.unreachable && await checkLanBridgeHealth()) {
+                            appendLog(`CT 150 cannot route directly to ${ip} — switching to Local LAN Bridge (127.0.0.1:8765)...`);
+                            initData = await runViaLanBridge();
+                        } else {
+                            if (sErr.unreachable) {
+                                sErr.message = `${ip} is not reachable from the cloud server and no Local LAN Bridge was detected. Download & run 'Windows Bridge (.cmd)' or 'Python Bridge (.py)' above on your laptop to initiate from any LAN.`;
+                            }
+                            throw sErr;
+                        }
+                    }
                 }
 
-                const detectedPort = initData.detected_port || 8123;
-                const finalPort = initData.active_port || 80;
+                const detectedPort = initData.detected_port || 80;
+                const finalPort = initData.active_port || detectedPort;
                 const macAddress = initData.mac_address || '';
                 const assignedSn = initData.serial_number;
-                if (portEl) portEl.value = `Verified Port ${finalPort} (was ${detectedPort})`;
+                if (portEl) portEl.value = `Verified Port ${finalPort}`;
 
                 setStep(prefix, 'probe', `Port ${detectedPort} • Login OK • ${macAddress || 'Verified'}`, true);
                 setStep(prefix, 'rebrand', `Rebranded (${defaultModel}) • Port ${finalPort}`, true);
@@ -8406,6 +9154,7 @@ remote_dashboard_port: ${c.dashboard_port || 10001}`;
                 fetchFleet();
 
             } catch (err) {
+                setStep(prefix, err.failed_step || 'probe', err.step_error || 'Failed', false);
                 if (trackerTitle) trackerTitle.innerText = `❌ Initiation Blocked: ${err.message}`;
                 appendLog(`ERROR: ${err.message}`);
                 showToast('Initiation failed: ' + err.message, 'error');
@@ -12962,6 +13711,23 @@ class DealerPortalHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, devices)
             return
 
+        elif parsed.path in ('/api/manufacturer/lan_bridge.py', '/api/manufacturer/lan_bridge.cmd'):
+            user = self.get_authenticated_user()
+            if not user or user.get('role') != 'manufacturer':
+                self.send_json(403, {'error': 'Manufacturer role required'})
+                return
+            is_cmd = parsed.path.endswith('.cmd')
+            content = (build_lan_bridge_cmd().replace('\n', '\r\n') if is_cmd else build_lan_bridge_py()).encode('utf-8')
+            fname = 'gavasah-lan-bridge.cmd' if is_cmd else 'gavasah-lan-bridge.py'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain; charset=utf-8')
+            self.send_header('Content-Disposition', f'attachment; filename="{fname}"')
+            self.send_header('Content-Length', str(len(content)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(content)
+            return
+
         # 3. Fleet Inventory (Scoped by Role)
         elif parsed.path == '/api/fleet':
             user = self.get_authenticated_user()
@@ -14783,7 +15549,115 @@ PersistentKeepalive = 25
 
         
 
-        # 11b. Initiate Gateway (Auto-probe 8123/80, verify login, rebrand + set port 80, verify before DB insert)
+        # 11b-0. Two-Phase Challenge Endpoints for Remote Local LAN Bridge
+        elif parsed.path == '/api/manufacturer/prepare_initiation':
+            user = self.get_authenticated_user()
+            if not user or user.get('role') != 'manufacturer':
+                self.send_json(403, {'error': 'Manufacturer role required'})
+                return
+            raw_body = self.read_request_body()
+            body = json.loads(raw_body) if raw_body else {}
+            device_ip = str(body.get('device_ip') or '').strip()
+            if not device_ip:
+                self.send_json(400, {'ok': False, 'error': 'Device IP address is required'})
+                return
+            device_type = body.get('device_type', 'standard')
+            if device_type == 'knx_ip':
+                model = body.get('model', 'GAVASAH-KNX-IP-01')
+                rebranded_title = body.get('title', 'GAVASAH KNX IP Router')
+                knx_loopback_locked = 1
+            else:
+                model = body.get('model', 'GAVASAH-GW')
+                rebranded_title = body.get('title', 'GAVASAH Smart Gateway')
+                knx_loopback_locked = 0
+            sn, auth_secret, dash_port, ssh_port = _allocate_gateway_identity()
+            challenge_id = secrets.token_urlsafe(24)
+            now_ts = int(time.time())
+            with PENDING_CHALLENGE_LOCK:
+                _clean_expired_challenges(now_ts)
+                PENDING_INITIATION_CHALLENGES[challenge_id] = {
+                    'challenge_id': challenge_id,
+                    'created_at': now_ts,
+                    'expires_at': now_ts + 180,
+                    'device_ip': device_ip,
+                    'device_type': device_type,
+                    'model': model,
+                    'title': rebranded_title,
+                    'knx_loopback_locked': knx_loopback_locked,
+                    'serial_number': sn,
+                    'auth_secret': auth_secret,
+                    'dashboard_port': dash_port,
+                    'ssh_port': ssh_port,
+                }
+            self.send_json(200, {
+                'ok': True,
+                'challenge_id': challenge_id,
+                'serial_number': sn,
+                'auth_secret': auth_secret,
+                'dashboard_port': dash_port,
+                'ssh_port': ssh_port,
+                'device_type': device_type,
+                'model': model,
+                'title': rebranded_title,
+                'hub_host': 'dealer.gavasah.com',
+                'hub_ssh_port': 2222,
+            })
+            return
+
+        elif parsed.path == '/api/manufacturer/commit_initiation':
+            user = self.get_authenticated_user()
+            if not user or user.get('role') != 'manufacturer':
+                self.send_json(403, {'error': 'Manufacturer role required'})
+                return
+            raw_body = self.read_request_body()
+            body = json.loads(raw_body) if raw_body else {}
+            challenge_id = str(body.get('challenge_id') or '').strip()
+            with PENDING_CHALLENGE_LOCK:
+                _clean_expired_challenges()
+                ch = PENDING_INITIATION_CHALLENGES.pop(challenge_id, None)
+            if not ch:
+                self.send_json(400, {'ok': False, 'failed_step': 'register', 'step_error': 'Invalid challenge', 'error': 'Initiation challenge expired or invalid'})
+                return
+            if str(body.get('device_ip') or '').strip() != ch['device_ip']:
+                self.send_json(400, {'ok': False, 'failed_step': 'register', 'step_error': 'IP mismatch', 'error': 'Device IP does not match challenge'})
+                return
+            verified_ok = bool(body.get('verified')) and (str(body.get('verified_location_name') or '').strip() == ch['title'])
+            active_port = int(body.get('active_port') or 0)
+            if not verified_ok or active_port not in (80, 8123):
+                self.send_json(502, {
+                    'ok': False,
+                    'failed_step': 'rebrand',
+                    'step_error': 'Verification failed',
+                    'logs': [f"BLOCKED DB WRITE: verified={body.get('verified')} location_name='{body.get('verified_location_name')}' port={active_port}"],
+                    'error': 'Gateway initiation/rebranding proof invalid. Not saved to database.',
+                })
+                return
+            mac_address = str(body.get('mac_address') or '').strip().upper()
+            _commit_verified_gateway(
+                ch['serial_number'], mac_address, ch['device_ip'], ch['device_type'], ch['model'],
+                ch['title'], ch['knx_loopback_locked'], ch['auth_secret'], ch['dashboard_port'], ch['ssh_port']
+            )
+            self.send_json(200, {
+                'ok': True,
+                'serial_number': ch['serial_number'],
+                'mac_address': mac_address,
+                'device_ip': ch['device_ip'],
+                'detected_port': int(body.get('detected_port') or active_port),
+                'active_port': active_port,
+                'addon_configured': bool(body.get('addon_configured')),
+                'device_type': ch['device_type'],
+                'model': ch['model'],
+                'rebranded_title': ch['title'],
+                'knx_loopback_locked': ch['knx_loopback_locked'],
+                'auth_secret': ch['auth_secret'],
+                'dashboard_port': ch['dashboard_port'],
+                'ssh_port': ch['ssh_port'],
+                'hub_host': 'dealer.gavasah.com',
+                'hub_ssh_port': 2222,
+            })
+            return
+
+        # 11b. Initiate Gateway (Server Direct + Active Tunnel Lookup, verifies login & live Core rebrand before DB insert)
         elif parsed.path == '/api/manufacturer/initiate_gateway':
             user = self.get_authenticated_user()
             if not user or user.get('role') != 'manufacturer':
@@ -14815,91 +15689,71 @@ PersistentKeepalive = 25
 
             logs = []
 
-            def _ha_probe_port(ip_addr, port_num, timeout_sec=3.0):
-                try:
-                    with socket.create_connection((ip_addr, port_num), timeout=timeout_sec):
-                        pass
-                    req = urllib.request.Request(f"http://{ip_addr}:{port_num}/api/")
-                    try:
-                        with urllib.request.urlopen(req, timeout=timeout_sec) as r:
-                            return r.status in (200, 401)
-                    except urllib.error.HTTPError as he:
-                        return he.code in (200, 401, 403)
-                except Exception:
-                    return False
-
-            def _ha_login_and_get_token(ip_addr, port_num, ha_user, ha_pass):
-                base_url = f"http://{ip_addr}:{port_num}"
-                client_id = f"{base_url}/"
-                req1 = urllib.request.Request(
-                    f"{base_url}/auth/login_flow",
-                    data=json.dumps({"client_id": client_id, "handler": ["homeassistant", None], "redirect_uri": client_id}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req1, timeout=6) as r1:
-                    flow = json.loads(r1.read().decode("utf-8"))
-                flow_id = flow.get("flow_id")
-                if not flow_id:
-                    raise RuntimeError("Home Assistant did not return a login flow_id")
-
-                req2 = urllib.request.Request(
-                    f"{base_url}/auth/login_flow/{flow_id}",
-                    data=json.dumps({"client_id": client_id, "username": ha_user, "password": ha_pass}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req2, timeout=6) as r2:
-                    step2 = json.loads(r2.read().decode("utf-8"))
-                if step2.get("type") != "create_entry" or not step2.get("result"):
-                    err_msg = (step2.get("description_placeholders") or {}).get("error") or (step2.get("errors") or {}).get("base") or "Invalid username or password"
-                    raise PermissionError(err_msg)
-
-                form_data = urllib.parse.urlencode({
-                    "grant_type": "authorization_code",
-                    "code": step2["result"],
-                    "client_id": client_id,
-                }).encode("utf-8")
-                req3 = urllib.request.Request(
-                    f"{base_url}/auth/token",
-                    data=form_data,
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req3, timeout=6) as r3:
-                    tok_data = json.loads(r3.read().decode("utf-8"))
-                acc = tok_data.get("access_token")
-                if not acc:
-                    raise RuntimeError("OAuth token exchange succeeded without access_token")
-                return acc
-
-            # Step 1: Auto-check port 8123 then 80
+            # Step 1: Probe direct IP on ports (80, 8123), then check active CT 150 client tunnels
+            target_host = device_ip
             detected_port = None
-            for cand_port in (8123, 80):
+            via_tunnel_cid = None
+            for cand_port in (80, 8123):
                 if _ha_probe_port(device_ip, cand_port):
                     detected_port = cand_port
                     break
 
             if not detected_port:
+                try:
+                    with DB_LOCK:
+                        conn_t = get_db_connection()
+                        rows_t = conn_t.execute(
+                            "SELECT client_id, wg_ip, dashboard_port, knx_ip, network_json FROM clients WHERE status = 'online'"
+                        ).fetchall()
+                        conn_t.close()
+                    for rt in rows_t:
+                        rtd = dict(rt)
+                        net_j = json.loads(rtd.get('network_json') or '{}') if rtd.get('network_json') else {}
+                        cand_ips = {str(rtd.get('wg_ip') or '').strip(), str(net_j.get('local_ipv4') or net_j.get('ip') or '').strip(), str(rtd.get('knx_ip') or '').strip()}
+                        if device_ip in cand_ips:
+                            if rtd.get('wg_ip'):
+                                for cp in (80, 8123):
+                                    if _ha_probe_port(rtd['wg_ip'], cp):
+                                        target_host = rtd['wg_ip']
+                                        detected_port = cp
+                                        via_tunnel_cid = rtd['client_id']
+                                        break
+                            if not detected_port and rtd.get('dashboard_port'):
+                                dp = int(rtd['dashboard_port'])
+                                if _ha_probe_port('127.0.0.1', dp):
+                                    target_host = '127.0.0.1'
+                                    detected_port = dp
+                                    via_tunnel_cid = rtd['client_id']
+                        if detected_port:
+                            break
+                except Exception:
+                    pass
+
+            if not detected_port:
                 self.send_json(502, {
                     'ok': False,
+                    'unreachable': True,
                     'failed_step': 'probe',
-                    'step_error': 'Unreachable on 8123 & 80',
-                    'logs': logs + [f"Probe failed: {device_ip} is not reachable on port 8123 or 80"],
-                    'error': f"Device {device_ip} is not reachable on port 8123 or 80. Verify device is online and reachable before initiating.",
+                    'step_error': 'Unreachable from server',
+                    'logs': logs + [f"Server probe failed: {device_ip} is not reachable directly on port 80/8123 or active tunnel"],
+                    'error': f"Device {device_ip} is not reachable from cloud server (CT 150) on port 80 or 8123.",
                 })
                 return
-            logs.append(f"Reachability OK: Home Assistant responded on http://{device_ip}:{detected_port}")
+            logs.append(
+                f"Reachability OK: Home Assistant responded via tunnel '{via_tunnel_cid}' ({target_host}:{detected_port})"
+                if via_tunnel_cid else
+                f"Reachability OK: Home Assistant responded on http://{target_host}:{detected_port}"
+            )
 
             # Step 2: Verify credentials & obtain live access_token BEFORE making any changes
             try:
-                access_token = _ha_login_and_get_token(device_ip, detected_port, username, password)
+                access_token = _ha_login_and_get_token(target_host, detected_port, username, password)
             except Exception as auth_ex:
                 self.send_json(401, {
                     'ok': False,
                     'failed_step': 'probe',
                     'step_error': 'Login failed',
-                    'logs': logs + [f"Login failed on http://{device_ip}:{detected_port}: {auth_ex}"],
+                    'logs': logs + [f"Login failed on http://{target_host}:{detected_port}: {auth_ex}"],
                     'error': f"Unable to log in to {device_ip}:{detected_port} with provided credentials: {auth_ex}",
                 })
                 return
@@ -14907,10 +15761,10 @@ PersistentKeepalive = 25
 
             auth_hdr = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
 
-            # Probe hardware MAC via Supervisor network info or matching unclaimed check-in
+            # Probe real hardware MAC via Supervisor network info, matching unclaimed check-in, or local ARP
             mac_address = ""
             try:
-                net_req = urllib.request.Request(f"http://{device_ip}:{detected_port}/api/hassio/network/info", headers=auth_hdr)
+                net_req = urllib.request.Request(f"http://{target_host}:{detected_port}/api/hassio/network/info", headers=auth_hdr)
                 with urllib.request.urlopen(net_req, timeout=5) as nr:
                     net_json = json.loads(nr.read().decode("utf-8"))
                 for iface in (net_json.get("data", {}).get("interfaces") or []):
@@ -14926,7 +15780,7 @@ PersistentKeepalive = 25
                     if uc.get('local_ip') == device_ip and uc.get('mac_address'):
                         mac_address = str(uc['mac_address']).strip().upper()
                         break
-            if not mac_address:
+            if not mac_address and target_host == device_ip:
                 try:
                     arp_out = subprocess.run(["ip", "neigh", "show", device_ip], capture_output=True, text=True, timeout=3).stdout
                     m_arp = re.search(r"lladdr\s+([0-9a-fA-F:]{17})", arp_out or "")
@@ -14934,32 +15788,14 @@ PersistentKeepalive = 25
                         mac_address = m_arp.group(1).upper()
                 except Exception:
                     pass
-            if not mac_address:
-                mac_address = str(body.get('mac_address') or '').strip().upper()
             logs.append(f"Hardware MAC resolved: {mac_address}" if mac_address else "Hardware MAC not exposed by device network API")
 
-            # Allocate SN/ports in memory only (DB insert deferred until ALL steps verified)
-            sn = generate_serial_number()
-            auth_secret = secrets.token_hex(16)
-            with DB_LOCK:
-                conn = get_db_connection()
-                cur = conn.cursor()
-                cur.execute("SELECT dashboard_port, ssh_port FROM clients")
-                c_ports = cur.fetchall()
-                cur.execute("SELECT dashboard_port, ssh_port FROM gateway_devices")
-                g_ports = cur.fetchall()
-                conn.close()
-                used_dash = {r['dashboard_port'] for r in c_ports if r['dashboard_port']} | {r['dashboard_port'] for r in g_ports if r['dashboard_port']}
-                used_ssh = {r['ssh_port'] for r in c_ports if r['ssh_port']} | {r['ssh_port'] for r in g_ports if r['ssh_port']}
-                dash_port = 10001
-                while dash_port in used_dash: dash_port += 1
-                ssh_port = 22001
-                while ssh_port in used_ssh: ssh_port += 1
+            sn, auth_secret, dash_port, ssh_port = _allocate_gateway_identity()
 
-            # Step 3: Rebrand HA Core + configure agent & switch HTTP port to 80
+            # Step 3: Rebrand HA Core & configure agent
             try:
                 reb_req = urllib.request.Request(
-                    f"http://{device_ip}:{detected_port}/api/config/core/update",
+                    f"http://{target_host}:{detected_port}/api/config/core/update",
                     data=json.dumps({"location_name": rebranded_title}).encode("utf-8"),
                     headers=auth_hdr,
                     method="POST",
@@ -14978,14 +15814,14 @@ PersistentKeepalive = 25
 
             addon_configured = False
             try:
-                addons_req = urllib.request.Request(f"http://{device_ip}:{detected_port}/api/hassio/addons", headers=auth_hdr)
+                addons_req = urllib.request.Request(f"http://{target_host}:{detected_port}/api/hassio/addons", headers=auth_hdr)
                 with urllib.request.urlopen(addons_req, timeout=6) as ar:
                     addons_data = json.loads(ar.read().decode("utf-8")).get("data", {}).get("addons", [])
                 g_addon = next((a for a in addons_data if "gavasah-cloud-agent" in str(a.get("slug", "")).lower()), None)
                 if g_addon and g_addon.get("slug"):
                     gslug = g_addon["slug"]
                     opt_req = urllib.request.Request(
-                        f"http://{device_ip}:{detected_port}/api/hassio/addons/{gslug}/options",
+                        f"http://{target_host}:{detected_port}/api/hassio/addons/{gslug}/options",
                         data=json.dumps({
                             "options": {
                                 "client_id": "factory-unclaimed",
@@ -15005,7 +15841,7 @@ PersistentKeepalive = 25
                     urllib.request.urlopen(opt_req, timeout=8).read()
                     try:
                         rst_req = urllib.request.Request(
-                            f"http://{device_ip}:{detected_port}/api/hassio/addons/{gslug}/restart",
+                            f"http://{target_host}:{detected_port}/api/hassio/addons/{gslug}/restart",
                             data=b"{}",
                             headers=auth_hdr,
                             method="POST",
@@ -15018,91 +15854,23 @@ PersistentKeepalive = 25
             except Exception as ad_ex:
                 logs.append(f"Add-on options notice: {ad_ex}")
 
-            # Switch HA HTTP port to default 80 if currently on 8123 (via SSH with POSIX fallback for HAOS Alpine)
-            active_port = detected_port
-            if detected_port != 80:
-                port80_sh = (
-                    "CFG=/homeassistant/configuration.yaml; [ -f \"$CFG\" ] || CFG=/config/configuration.yaml; "
-                    "if command -v python3 >/dev/null 2>&1; then "
-                    "python3 -c \"import pathlib,re; p=pathlib.Path('$CFG'); "
-                    "t=p.read_text(encoding='utf-8') if p.exists() else ''; "
-                    "t=re.sub(r'(?m)^[ \\t]*server_port:[ \\t]*\\d+.*$', '  server_port: 80', t) if re.search(r'(?m)^[ \\t]*server_port:', t) "
-                    "else (re.sub(r'(?m)^http:[ \\t]*$', 'http:\\n  server_port: 80', t, count=1) if re.search(r'(?m)^http:[ \\t]*$', t) else t.rstrip()+'\\nhttp:\\n  server_port: 80\\n'); "
-                    "p.write_text(t, encoding='utf-8')\"; "
-                    "else "
-                    "if grep -qE '^[[:space:]]*server_port:' \"$CFG\" 2>/dev/null; then "
-                    "sed -i 's/^[[:space:]]*server_port:.*/  server_port: 80/' \"$CFG\"; "
-                    "elif grep -qE '^http:[[:space:]]*$' \"$CFG\" 2>/dev/null; then "
-                    "sed -i '0,/^http:[[:space:]]*$/s//http:\\n  server_port: 80/' \"$CFG\"; "
-                    "else printf '\\nhttp:\\n  server_port: 80\\n' >> \"$CFG\"; fi; "
-                    "fi"
-                )
-                ssh_ok = False
-                ssh_users = [username] if username == "root" else [username, "root"]
-                for ssh_p in (22, 2222):
-                    for ssh_u in ssh_users:
-                        try:
-                            res_ssh = subprocess.run(
-                                [
-                                    "sshpass", "-p", password, "ssh",
-                                    "-p", str(ssh_p),
-                                    "-o", "StrictHostKeyChecking=no",
-                                    "-o", "PreferredAuthentications=password",
-                                    "-o", "PubkeyAuthentication=no",
-                                    "-o", "NumberOfPasswordPrompts=1",
-                                    "-o", "ConnectTimeout=4",
-                                    f"{ssh_u}@{device_ip}",
-                                    port80_sh,
-                                ],
-                                capture_output=True, text=True, timeout=12
-                            )
-                            if res_ssh.returncode == 0:
-                                ssh_ok = True
-                                logs.append(f"Updated HA configuration.yaml server_port -> 80 via SSH {ssh_u}@{device_ip}:{ssh_p}")
-                                break
-                        except Exception:
-                            pass
-                    if ssh_ok:
-                        break
-                if not ssh_ok:
-                    logs.append(f"SSH configuration failed on ports 22/2222 for user(s) {', '.join(ssh_users)}")
-                else:
-                    try:
-                        crestart = urllib.request.Request(
-                            f"http://{device_ip}:{detected_port}/api/services/homeassistant/restart",
-                            data=b"{}",
-                            headers=auth_hdr,
-                            method="POST",
-                        )
-                        urllib.request.urlopen(crestart, timeout=5).read()
-                    except Exception:
-                        pass
-                    for _ in range(15):
-                        time.sleep(2)
-                        if _ha_probe_port(device_ip, 80, timeout_sec=2.0):
-                            active_port = 80
-                            break
-
-            # Step 4: Final Post-Initiation Verification Gate BEFORE DB insert
+            # Step 4: Verify live /api/config location_name BEFORE DB insert
             verified = False
             verify_err = ""
-            if active_port != 80:
-                verify_err = f"Gateway remained on port {active_port} and did not verify on default port 80"
-            else:
-                for _attempt in range(5):
-                    try:
-                        v_req = urllib.request.Request(f"http://{device_ip}:80/api/config", headers=auth_hdr)
-                        with urllib.request.urlopen(v_req, timeout=6) as vr:
-                            v_cfg = json.loads(vr.read().decode("utf-8"))
-                        if v_cfg.get("location_name") == rebranded_title:
-                            verified = True
-                            logs.append(f"Verified device live on port 80 with location_name='{rebranded_title}'")
-                            break
-                        verify_err = f"Verification mismatch: location_name is '{v_cfg.get('location_name')}', expected '{rebranded_title}'"
+            for _attempt in range(3):
+                try:
+                    v_req = urllib.request.Request(f"http://{target_host}:{detected_port}/api/config", headers=auth_hdr)
+                    with urllib.request.urlopen(v_req, timeout=6) as vr:
+                        v_cfg = json.loads(vr.read().decode("utf-8"))
+                    if v_cfg.get("location_name") == rebranded_title:
+                        verified = True
+                        logs.append(f"Verified device live on port {detected_port} with location_name='{rebranded_title}'")
                         break
-                    except Exception as vex:
-                        verify_err = f"Post-rebrand check on http://{device_ip}:80 failed: {vex}"
-                        time.sleep(1.5)
+                    verify_err = f"Verification mismatch: location_name is '{v_cfg.get('location_name')}', expected '{rebranded_title}'"
+                    break
+                except Exception as vex:
+                    verify_err = f"Post-rebrand check on http://{target_host}:{detected_port} failed: {vex}"
+                    time.sleep(1.0)
 
             if not verified:
                 self.send_json(502, {
@@ -15115,16 +15883,7 @@ PersistentKeepalive = 25
                 return
 
             # Step 5: Confirmed & Verified -> Commit into gateway_devices DB
-            with DB_LOCK:
-                conn = get_db_connection()
-                now = int(time.time())
-                conn.execute("""INSERT OR REPLACE INTO gateway_devices
-                    (serial_number, mac_address, device_ip, device_type, model, rebranded_title, knx_loopback_locked, auth_secret, dashboard_port, ssh_port, status, linked_client_id, linked_dealer_id, initiated_at, last_ip)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', NULL, NULL, ?, ?)""",
-                    (sn, mac_address, device_ip, device_type, model, rebranded_title, knx_loopback_locked, auth_secret, dash_port, ssh_port, now, device_ip)
-                )
-                conn.commit()
-                conn.close()
+            _commit_verified_gateway(sn, mac_address, device_ip, device_type, model, rebranded_title, knx_loopback_locked, auth_secret, dash_port, ssh_port)
 
             self.send_json(200, {
                 'ok': True,
@@ -15132,7 +15891,7 @@ PersistentKeepalive = 25
                 'mac_address': mac_address,
                 'device_ip': device_ip,
                 'detected_port': detected_port,
-                'active_port': active_port,
+                'active_port': detected_port,
                 'addon_configured': addon_configured,
                 'device_type': device_type,
                 'model': model,
