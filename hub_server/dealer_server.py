@@ -17781,6 +17781,67 @@ PersistentKeepalive = 25
             })
             return
 
+        # 15b. Isolated Gateway Panic Alert Dispatch (Private Emergency Contacts Only — Never Dealers/Integrators/HQ)
+        elif parsed.path == '/api/panic_alert':
+            raw_body = self.read_request_body()
+            body = {}
+            if raw_body and raw_body.strip():
+                try:
+                    body = json.loads(raw_body)
+                except Exception:
+                    body = {}
+
+            client_id = str(body.get('client_id') or '').strip()
+            auth_hdr = self.headers.get('Authorization', '').replace('Bearer ', '').strip()
+            secret = str(body.get('auth_key') or body.get('auth_secret') or body.get('secret') or auth_hdr or '').strip()
+
+            if not client_id:
+                self.send_json(400, {'error': 'Missing client_id in panic_alert payload'})
+                return
+
+            with DB_LOCK:
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM clients WHERE client_id = ?", (client_id,))
+                row = cur.fetchone()
+                if not row:
+                    cur.execute("SELECT * FROM clients WHERE lower(client_id) = lower(?)", (client_id,))
+                    row = cur.fetchone()
+                conn.close()
+
+            if not row:
+                self.send_json(404, {'error': 'Client not registered'})
+                return
+
+            client = dict(row)
+            client_id = client['client_id']
+            expected_secret = str(client.get('auth_secret') or '').strip()
+            if expected_secret and not secrets.compare_digest(secret.encode('utf-8'), expected_secret.encode('utf-8')):
+                self.send_json(403, {'error': 'Unauthorized gateway panic_alert request'})
+                return
+
+            raw_recipients = body.get('recipients') or []
+            if not isinstance(raw_recipients, list) or not raw_recipients:
+                self.send_json(400, {'error': 'No emergency recipients provided'})
+                return
+
+            slot_num = int(body.get('slot') or 0)
+            room_name = str(body.get('room_name') or f'Slot {slot_num}').strip()[:80]
+            custom_message = str(body.get('message') or '').strip()[:500]
+            triggered_at = int(body.get('triggered_at') or time.time())
+
+            res = send_private_panic_whatsapp(
+                client=client,
+                slot_num=slot_num,
+                room_name=room_name,
+                custom_message=custom_message,
+                raw_recipients=raw_recipients,
+                trigger_source=str(body.get('trigger_source') or 'gateway').strip()[:32],
+                triggered_at=triggered_at,
+            )
+            self.send_json(200, res)
+            return
+
         # 16. Gateway Telemetry Heartbeat (KNX-IP Controller Ingestion)
         elif parsed.path == '/api/heartbeat':
             raw_body = self.read_request_body()
@@ -21013,6 +21074,98 @@ def send_whatsapp_alert_to_contacts(client_id, message, alert_key='general', sup
             except Exception as ex:
                 print(f"[!] WhatsApp dispatch to {clean_phone} error: {ex}", flush=True)
     return sent_count
+
+
+def send_private_panic_whatsapp(
+    client,
+    slot_num: int,
+    room_name: str,
+    custom_message: str,
+    raw_recipients: list,
+    trigger_source: str = 'gateway',
+    triggered_at: int = 0,
+):
+    """
+    Dispatches an emergency panic WhatsApp broadcast ONLY to the caller-supplied
+    emergency mobile numbers (max 10 slots).
+    Strictly NEVER notifies dealers, integrators, or manufacturer contacts.
+    """
+    client_id = client.get('client_id', '')
+    client_name = str(client.get('name') or client_id or 'Gavasah Gateway').strip()
+    clean_phones = []
+    seen = set()
+    for p in (raw_recipients or [])[:10]:
+        digits = re.sub(r'[^0-9]', '', str(p or ''))
+        if len(digits) == 10 and digits[0] in ('6', '7', '8', '9'):
+            digits = '91' + digits
+        if len(digits) >= 10 and digits not in seen:
+            seen.add(digits)
+            clean_phones.append(digits)
+
+    if not clean_phones:
+        return {
+            'ok': False,
+            'sent_count': 0,
+            'total_recipients': 0,
+            'slot': slot_num,
+            'room_name': room_name,
+            'isolated_emergency_only': True,
+            'error': 'No valid 10+ digit emergency mobile numbers supplied',
+        }
+
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    ts_val = int(triggered_at or time.time())
+    dt_str = datetime.datetime.fromtimestamp(ts_val, tz=ist_tz).strftime('%Y-%m-%d %H:%M:%S IST')
+    msg_core = str(custom_message or '').strip() or f"URGENT PANIC ALERT ({room_name}): Emergency triggered. Immediate assistance required!"
+    full_msg = (
+        f"🚨 *PANIC EMERGENCY ALERT*\n\n"
+        f"{msg_core}\n\n"
+        f"🏠 *Gateway:* {client_name}\n"
+        f"📍 *Entity / Slot:* {room_name} (Slot #{slot_num})\n"
+        f"⏱️ *Time:* {dt_str}\n\n"
+        f"_Sent exclusively to this gateway's configured emergency contacts._"
+    )
+
+    sent_count = 0
+    last_err = ''
+    for phone in clean_phones:
+        try:
+            wa_payload = json.dumps({'phone': phone, 'message': full_msg}).encode('utf-8')
+            req = urllib.request.Request(
+                'http://127.0.0.1:3005/send',
+                data=wa_payload,
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                raw_resp = resp.read().decode('utf-8') or '{}'
+                try:
+                    rj = json.loads(raw_resp)
+                except Exception:
+                    rj = {}
+                if rj.get('error') and not rj.get('ok'):
+                    last_err = str(rj.get('error'))
+                else:
+                    sent_count += 1
+        except Exception as ex:
+            last_err = str(ex)
+
+    print(
+        f"[PANIC_ALERT_PRIVATE] client={client_id} slot={slot_num} room='{room_name}' "
+        f"source={trigger_source} sent={sent_count}/{len(clean_phones)}",
+        flush=True,
+    )
+    res = {
+        'ok': sent_count > 0,
+        'sent_count': sent_count,
+        'total_recipients': len(clean_phones),
+        'slot': slot_num,
+        'room_name': room_name,
+        'isolated_emergency_only': True,
+    }
+    if sent_count == 0:
+        res['error'] = last_err or 'WhatsApp bridge (:3005) unavailable or disconnected'
+    return res
 
 def is_ha_entry_ignored(e):
     if not isinstance(e, dict): return True

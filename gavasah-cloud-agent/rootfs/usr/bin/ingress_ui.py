@@ -261,6 +261,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border: 1px solid var(--cyan); padding: 10px 16px; border-radius: 10px;
     font-size: 13px; display: none; z-index: 99; box-shadow: 0 10px 25px rgba(0,0,0,0.4);
   }
+  .btn-danger {
+    background: linear-gradient(135deg, #ef4444, #dc2626);
+    color: #fff; border: none; padding: 8px 14px; border-radius: 8px;
+    font-weight: 700; font-size: 12px; cursor: pointer;
+  }
+  .btn-danger:hover { opacity: 0.92; }
+  .banner-danger { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #fecaca; }
+  .panic-input, .panic-textarea {
+    width: 100%; background: var(--card-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px;
+    font-size: 13px; font-family: inherit; outline: none;
+  }
+  .panic-textarea { resize: vertical; min-height: 46px; line-height: 1.35; }
+  .panic-input:focus, .panic-textarea:focus { border-color: var(--cyan); }
+  .switch.danger-switch input:checked + .slider { background: var(--red); box-shadow: 0 0 10px rgba(239,68,68,0.55); }
+  .nav-badge.alert-on { background: rgba(239,68,68,0.22); color: #fecaca; border: 1px solid rgba(239,68,68,0.45); }
 
   @media (max-width: 780px) {
     .layout { flex-direction: column; }
@@ -285,6 +301,10 @@ let ipFilter = 'all';
 let scanInFlight = false;
 let latestStatusData = null;
 let latestAutoIpData = null;
+let latestPanicData = null;
+let panicDraft = null;
+let panicDirty = false;
+let panicSaving = false;
 
 function setTab(tab) {
   activeTab = tab;
@@ -292,6 +312,7 @@ function setTab(tab) {
   renderApp();
   window.scrollTo(0, 0);
   if (tab === 'autoip') loadAutoIp(false);
+  if (tab === 'panic') loadPanic(true);
 }
 
 function setIpFilter(f) {
@@ -695,12 +716,337 @@ function renderMainPanePreserveFocus() {
   }
 }
 
+function syncPanicDraftFromServer(pdata, forceReset) {
+  if (!pdata) return;
+  if (forceReset || !panicDraft || !panicDirty) {
+    panicDraft = {
+      slots: (pdata.slots || []).map(s => ({
+        slot: s.slot,
+        room_name: s.room_name || ('Slot ' + s.slot),
+        message: s.message || '',
+        entity_id: s.entity_id || ('input_boolean.gavasah_panic_slot_' + s.slot),
+        enabled: s.enabled !== false,
+      })),
+      contacts: (pdata.contacts || []).map(c => ({
+        slot: c.slot,
+        label: c.label || ('Emergency Contact ' + c.slot),
+        phone: c.phone || '',
+        enabled: c.enabled !== false,
+      })),
+    };
+    if (forceReset) panicDirty = false;
+  }
+}
+
+function updatePanicDirtyBadge() {
+  const el = document.getElementById('panicUnsavedBanner');
+  if (el) el.style.display = panicDirty ? 'flex' : 'none';
+}
+
+function editPanicSlotField(slotNum, field, val) {
+  if (!panicDraft) return;
+  const item = panicDraft.slots.find(s => Number(s.slot) === Number(slotNum));
+  if (item) {
+    item[field] = val;
+    panicDirty = true;
+    updatePanicDirtyBadge();
+  }
+}
+
+function editPanicContactField(slotNum, field, val) {
+  if (!panicDraft) return;
+  const item = panicDraft.contacts.find(c => Number(c.slot) === Number(slotNum));
+  if (item) {
+    item[field] = val;
+    panicDirty = true;
+    updatePanicDirtyBadge();
+  }
+}
+
+function updatePanicLiveBadgesOnly() {
+  if (!latestPanicData || activeTab !== 'panic') return;
+  (latestPanicData.slots || []).forEach(s => {
+    const chk = document.getElementById('panic-toggle-' + s.slot);
+    if (chk) chk.checked = (s.state === 'on');
+    const lbl = document.getElementById('panic-state-lbl-' + s.slot);
+    if (lbl) {
+      lbl.textContent = s.state === 'on' ? '🚨 TRIGGERED' : 'OFF (Armed)';
+      lbl.style.color = s.state === 'on' ? 'var(--red)' : 'var(--muted)';
+    }
+  });
+  const activeStat = document.getElementById('panicStatActive');
+  if (activeStat) {
+    const ac = latestPanicData.active_count || 0;
+    activeStat.textContent = ac;
+    activeStat.style.color = ac > 0 ? 'var(--red)' : 'var(--green)';
+  }
+}
+
+async function savePanicSettings() {
+  if (!panicDraft || panicSaving) return;
+  panicSaving = true;
+  renderMainPane(true);
+  try {
+    const r = await fetch('api/panic/save_config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({slots: panicDraft.slots, contacts: panicDraft.contacts}),
+    });
+    const res = await r.json();
+    if (res.ok) {
+      latestPanicData = res;
+      syncPanicDraftFromServer(res, true);
+      updateSidePanicBadge();
+      showToast('Saved 10 panic entities, messages & emergency contacts');
+    } else {
+      showToast('Save error: ' + (res.error || 'failed'));
+    }
+  } catch (e) {
+    showToast('Error: ' + e.message);
+  } finally {
+    panicSaving = false;
+    renderMainPane(true);
+  }
+}
+
+async function togglePanicSlot(slotNum, turnOn) {
+  try {
+    const r = await fetch('api/panic/toggle', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({slot: slotNum, state: !!turnOn}),
+    });
+    const res = await r.json();
+    if (res.ok) {
+      latestPanicData = res;
+      if (!panicDirty) syncPanicDraftFromServer(res, true);
+      updateSidePanicBadge();
+      renderMainPane(true);
+      if (turnOn && res.triggered) {
+        showToast('Slot ' + slotNum + ': ' + (res.triggered.detail || 'Alert processed'));
+      } else {
+        showToast('Slot ' + slotNum + ' turned ' + (turnOn ? 'ON' : 'OFF'));
+      }
+    } else {
+      showToast('Toggle error: ' + (res.error || 'failed'));
+    }
+  } catch (e) {
+    showToast('Error: ' + e.message);
+  }
+}
+
+async function resetAllPanicSlots() {
+  try {
+    const r = await fetch('api/panic/reset_all', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const res = await r.json();
+    if (res.ok) {
+      latestPanicData = res;
+      updateSidePanicBadge();
+      renderMainPane(true);
+      showToast('All 10 panic entities reset to OFF');
+    }
+  } catch (e) {
+    showToast('Error: ' + e.message);
+  }
+}
+
+function updateSidePanicBadge() {
+  const b = document.getElementById('sidePanicCount');
+  if (!b || !latestPanicData) return;
+  const ac = latestPanicData.active_count || 0;
+  if (ac > 0) {
+    b.textContent = ac + ' ON';
+    b.className = 'nav-badge alert-on';
+  } else {
+    b.textContent = (latestPanicData.configured_contacts || 0) + '/10';
+    b.className = 'nav-badge';
+  }
+}
+
+function renderPanicTab(data, pdata) {
+  const p = pdata || {slots: [], contacts: [], history: [], active_count: 0, configured_contacts: 0};
+  syncPanicDraftFromServer(p, false);
+  const draftSlots = (panicDraft && panicDraft.slots) || p.slots || [];
+  const draftContacts = (panicDraft && panicDraft.contacts) || p.contacts || [];
+  const activeCount = p.active_count || 0;
+  const configuredContacts = p.configured_contacts || 0;
+  const liveBySlot = {};
+  (p.slots || []).forEach(s => { liveBySlot[s.slot] = s; });
+
+  const slotsRows = draftSlots.map(s => {
+    const live = liveBySlot[s.slot] || {};
+    const isOn = live.state === 'on';
+    const lastTs = live.last_triggered_ts ? fmtAge(live.last_triggered_ts) : 'Never';
+    return `
+      <tr>
+        <td style="white-space:nowrap;">
+          <span class="tag">#${String(s.slot).padStart(2, '0')}</span>
+          <div class="mono" style="margin-top:4px;color:var(--muted);font-size:11px;">${esc(s.entity_id)}</div>
+        </td>
+        <td style="min-width:170px;">
+          <input class="panic-input" type="text" maxlength="60" value="${esc(s.room_name || '')}"
+                 placeholder="Room / Entity Label"
+                 oninput="editPanicSlotField(${s.slot}, 'room_name', this.value)" />
+          <div style="font-size:11px;color:var(--muted);margin-top:4px;">Last fired: ${esc(lastTs)}</div>
+        </td>
+        <td style="min-width:290px;">
+          <textarea class="panic-textarea" maxlength="400"
+                    placeholder="Emergency WhatsApp message sent to all 10 mobile numbers when triggered..."
+                    oninput="editPanicSlotField(${s.slot}, 'message', this.value)">${esc(s.message || '')}</textarea>
+        </td>
+        <td style="text-align:right;white-space:nowrap;">
+          <div style="display:inline-flex;align-items:center;gap:10px;">
+            <span id="panic-state-lbl-${s.slot}" style="font-size:12px;font-weight:700;color:${isOn ? 'var(--red)' : 'var(--muted)'};">
+              ${isOn ? '🚨 TRIGGERED' : 'OFF (Armed)'}
+            </span>
+            <label class="switch danger-switch" title="Trigger or Reset HA Entity ${esc(s.entity_id)}">
+              <input id="panic-toggle-${s.slot}" type="checkbox" ${isOn ? 'checked' : ''} onchange="togglePanicSlot(${s.slot}, this.checked)">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </td>
+      </tr>`;
+  }).join('');
+
+  const contactsRows = draftContacts.map(c => {
+    const cleanLen = String(c.phone || '').replace(/[^0-9]/g, '').length;
+    const isValid = cleanLen >= 10;
+    const pill = !c.enabled
+      ? `<span class="badge warn">Disabled</span>`
+      : (isValid ? `<span class="badge ok">Ready</span>` : `<span class="badge" style="background:rgba(148,163,184,0.12);color:var(--muted);">Empty</span>`);
+    return `
+      <tr>
+        <td><span class="tag">#${String(c.slot).padStart(2, '0')}</span></td>
+        <td style="min-width:170px;">
+          <input class="panic-input" type="text" maxlength="48" value="${esc(c.label || '')}"
+                 placeholder="Contact Label (e.g. Owner / Security)"
+                 oninput="editPanicContactField(${c.slot}, 'label', this.value)" />
+        </td>
+        <td style="min-width:210px;">
+          <input class="panic-input mono" type="text" maxlength="24" value="${esc(c.phone || '')}"
+                 placeholder="+919876543210 or 9876543210"
+                 oninput="editPanicContactField(${c.slot}, 'phone', this.value)" />
+        </td>
+        <td>${pill}</td>
+        <td style="text-align:right;">
+          <label class="switch" title="Include this number in panic broadcasts">
+            <input type="checkbox" ${c.enabled ? 'checked' : ''} onchange="editPanicContactField(${c.slot}, 'enabled', this.checked)">
+            <span class="slider"></span>
+          </label>
+        </td>
+      </tr>`;
+  }).join('');
+
+  const histList = p.history || [];
+  const histRows = histList.length ? histList.slice(0, 10).map(h => `
+    <tr>
+      <td style="white-space:nowrap;color:var(--muted);font-size:12px;">${esc(fmtAge(h.ts))}</td>
+      <td><b>${esc(h.room_name || ('Slot ' + h.slot))}</b><div class="mono" style="font-size:11px;color:var(--muted);">${esc(h.entity_id || '')}</div></td>
+      <td style="font-size:12px;max-width:300px;word-break:break-word;">${esc(h.message || '')}</td>
+      <td style="white-space:nowrap;"><span class="badge ${h.status==='sent'?'ok':(h.status==='no_contacts'?'warn':'err')}">${esc(h.sent_count || 0)}/${esc(h.recipients_count || 0)} sent</span></td>
+      <td style="font-size:12px;color:var(--muted);">${esc(h.detail || '')}</td>
+    </tr>`).join('') : `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:16px;">No panic alerts triggered yet.</td></tr>`;
+
+  return `
+    <div class="header">
+      <div class="brand">
+        <h1>🚨 Panic Alert System <span class="tag">10 Entities &bull; 10 Numbers</span></h1>
+        <p>When ANY of the 10 separate Home Assistant entities turns ON, its custom emergency message is sent via WhatsApp to ALL configured emergency numbers below.</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn" ${panicSaving ? 'disabled' : ''} onclick="savePanicSettings()">${panicSaving ? 'Saving...' : '💾 Save All Settings'}</button>
+        <button class="btn btn-ghost" onclick="resetAllPanicSlots()">Reset All OFF</button>
+      </div>
+    </div>
+
+    <div class="banner ${activeCount > 0 ? 'banner-danger' : 'banner-info'}">
+      <span>🔒 <b>Strict Privacy Isolation:</b> Panic WhatsApp alerts dispatch <b>ONLY</b> to the 10 emergency mobile numbers configured below — dealers, integrators, and manufacturer contacts are never notified.</span>
+    </div>
+
+    <div id="panicUnsavedBanner" class="banner banner-warn" style="display:${panicDirty ? 'flex' : 'none'};">
+      <span>✏️ You have unsaved changes to panic labels, messages, or phone numbers.</span>
+      <button class="btn" ${panicSaving ? 'disabled' : ''} onclick="savePanicSettings()">Save Now</button>
+    </div>
+
+    <div class="stats-grid">
+      <div class="stat-card"><div class="stat-label">Separate Panic Entities</div><div class="stat-val" style="color:var(--cyan);">10</div></div>
+      <div class="stat-card"><div class="stat-label">Active Triggered</div><div class="stat-val" id="panicStatActive" style="color:${activeCount > 0 ? 'var(--red)' : 'var(--green)'};">${activeCount}</div></div>
+      <div class="stat-card"><div class="stat-label">Configured Numbers</div><div class="stat-val" style="color:var(--green);">${configuredContacts} / 10</div></div>
+      <div class="stat-card"><div class="stat-label">Recipient Policy</div><div class="stat-val" style="font-size:15px;padding-top:6px;color:var(--cyan);">Private Emergency Only</div></div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">
+        <span>1. 10 Separate Panic Entities &amp; 10 Custom Emergency Messages</span>
+        <span style="font-size:11px;color:var(--muted);text-transform:none;">Available in Home Assistant Dashboards, Automations &amp; KNX Buttons</span>
+      </div>
+      <div class="ip-table-wrap">
+        <table class="ip-table">
+          <thead>
+            <tr>
+              <th>Slot / HA Entity</th>
+              <th>Editable Room / Entity Name</th>
+              <th>Emergency WhatsApp Message (Broadcast When Triggered)</th>
+              <th style="text-align:right;">Live Panic Toggle</th>
+            </tr>
+          </thead>
+          <tbody>${slotsRows}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">
+        <span>2. 10 Emergency Notification Mobile Numbers (All Receive Message on Any Trigger)</span>
+        <span style="font-size:11px;color:var(--muted);text-transform:none;">Private Gateway Contacts Only</span>
+      </div>
+      <div class="ip-table-wrap">
+        <table class="ip-table">
+          <thead>
+            <tr>
+              <th>Slot</th>
+              <th>Contact Label</th>
+              <th>WhatsApp Mobile Number</th>
+              <th>Status</th>
+              <th style="text-align:right;">Enabled</th>
+            </tr>
+          </thead>
+          <tbody>${contactsRows}</tbody>
+        </table>
+      </div>
+      <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:10px;">
+        <button class="btn" ${panicSaving ? 'disabled' : ''} onclick="savePanicSettings()">${panicSaving ? 'Saving...' : '💾 Save 10 Entities, Messages & Emergency Numbers'}</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title"><span>3. Recent Panic Broadcast History</span></div>
+      <div class="ip-table-wrap">
+        <table class="ip-table">
+          <thead>
+            <tr>
+              <th>When</th>
+              <th>Triggered Entity</th>
+              <th>Emergency Message</th>
+              <th>WhatsApp Broadcast</th>
+              <th>Delivery Detail</th>
+            </tr>
+          </thead>
+          <tbody>${histRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
 function renderMainPane(forceRender) {
   const pane = document.getElementById('mainPane');
   if (!pane || !latestStatusData) return;
   const newHtml = activeTab === 'autoip'
     ? renderAutoIpTab(latestStatusData, latestAutoIpData)
-    : renderHealingTab(latestStatusData);
+    : (activeTab === 'panic'
+      ? renderPanicTab(latestStatusData, latestPanicData)
+      : renderHealingTab(latestStatusData));
 
   // Skip DOM replacement completely if nothing changed (prevents scroll jump on 10s poll)
   if (!forceRender && pane._lastHtml === newHtml) {
@@ -746,6 +1092,8 @@ function renderApp() {
 
   const healCount = (data.items || []).length;
   const ipCount = ((latestAutoIpData && latestAutoIpData.devices) || []).length;
+  const pActive = (latestPanicData && latestPanicData.active_count) || 0;
+  const pCfgCount = latestPanicData ? ((latestPanicData.configured_contacts || 0) + '/10') : '10';
 
   app.innerHTML = `
     <div class="layout">
@@ -762,6 +1110,10 @@ function renderApp() {
           <button class="nav-tab ${activeTab==='autoip'?'active':''}" onclick="setTab('autoip')">
             <span>Auto IP Address</span>
             <span class="nav-badge" id="sideIpCount">${ipCount || '...'}</span>
+          </button>
+          <button class="nav-tab ${activeTab==='panic'?'active':''}" onclick="setTab('panic')">
+            <span>🚨 Panic Alert System</span>
+            <span class="nav-badge ${pActive>0?'alert-on':''}" id="sidePanicCount">${pActive>0?(pActive+' ON'):pCfgCount}</span>
           </button>
         </nav>
         <div class="side-footer">
@@ -790,6 +1142,27 @@ async function loadAutoIp(rerenderWhole) {
   }
 }
 
+async function loadPanic(forceUiRender) {
+  try {
+    const r = await fetch('api/panic/status?t=' + Date.now());
+    latestPanicData = await r.json();
+    updateSidePanicBadge();
+    if (activeTab === 'panic') {
+      const ae = document.activeElement;
+      const editingPanic = panicDirty || (ae && (ae.classList.contains('panic-input') || ae.classList.contains('panic-textarea')));
+      if (forceUiRender && !editingPanic) {
+        renderMainPane(true);
+      } else if (editingPanic) {
+        updatePanicLiveBadgesOnly();
+      } else {
+        renderMainPane(false);
+      }
+    }
+  } catch (e) {
+    // ignore transient poll errors
+  }
+}
+
 async function refreshAll(notify) {
   try {
     const r = await fetch('api/status?t=' + Date.now());
@@ -804,6 +1177,7 @@ async function refreshAll(notify) {
       }
     }
     await loadAutoIp(!document.getElementById('mainPane'));
+    await loadPanic(false);
     if (notify) showToast('Refreshed');
   } catch (e) {
     if (!latestStatusData) {
@@ -827,6 +1201,7 @@ def start_ingress_server(
     log_fn,
     port=8099,
     auto_ip_api=None,
+    panic_api=None,
 ):
     """Starts the Home Assistant Sidebar Ingress HTTP server (port 8099)."""
     class Handler(BaseHTTPRequestHandler):
@@ -857,6 +1232,16 @@ def start_ingress_server(
                         self._send_json(200, auto_ip_api["get_status"]())
                     else:
                         self._send_json(200, {"devices": [], "last_scan_ts": 0})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                return
+
+            if path.endswith("/api/panic/status") or path == "/api/panic/status":
+                try:
+                    if panic_api and "get_status" in panic_api:
+                        self._send_json(200, panic_api["get_status"]())
+                    else:
+                        self._send_json(200, {"slots": [], "contacts": [], "history": [], "active_count": 0, "configured_contacts": 0})
                 except Exception as e:
                     self._send_json(500, {"error": str(e)})
                 return
@@ -914,6 +1299,41 @@ def start_ingress_server(
             if path.endswith("/api/verify_license") or path == "/api/verify_license":
                 res = verify_fn()
                 self._send_json(200, res)
+                return
+
+            if path.endswith("/api/panic/save_config") or path == "/api/panic/save_config":
+                try:
+                    if panic_api and "save_config" in panic_api:
+                        ok, res = panic_api["save_config"](body)
+                        self._send_json(200 if ok else 400, res)
+                    else:
+                        self._send_json(501, {"error": "Panic Alert manager unavailable"})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                return
+
+            if path.endswith("/api/panic/toggle") or path == "/api/panic/toggle":
+                try:
+                    slot_num = int(body.get("slot") or 0)
+                    turn_on = bool(body.get("state", False))
+                    if panic_api and "toggle" in panic_api:
+                        ok, res = panic_api["toggle"](slot_num, turn_on)
+                        self._send_json(200 if ok else 400, res)
+                    else:
+                        self._send_json(501, {"error": "Panic Alert manager unavailable"})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                return
+
+            if path.endswith("/api/panic/reset_all") or path == "/api/panic/reset_all":
+                try:
+                    if panic_api and "reset_all" in panic_api:
+                        ok, res = panic_api["reset_all"]()
+                        self._send_json(200 if ok else 400, res)
+                    else:
+                        self._send_json(501, {"error": "Panic Alert manager unavailable"})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
                 return
 
             self._send_json(404, {"error": "Not found"})

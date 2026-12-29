@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.13"
+ADDON_VERSION = "1.5.14"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 300
 STABILIZATION_SEC = 300
@@ -3059,7 +3059,7 @@ def main():
     # Initial Anti-Piracy Activation Verification
     verify_device_activation(opts)
 
-    # Start Home Assistant Sidebar Ingress UI (Port 8099) & Auto IP Engine
+    # Start Home Assistant Sidebar Ingress UI (Port 8099), Auto IP Engine & Panic Alert System
     try:
         from ingress_ui import start_ingress_server
         from auto_ip_manager import (
@@ -3067,6 +3067,13 @@ def main():
             get_auto_ip_status,
             set_auto_ip_toggle,
             start_auto_ip_loop,
+        )
+        from panic_alert_manager import (
+            get_panic_status,
+            reset_all_panic_slots,
+            save_panic_settings,
+            set_panic_slot_state,
+            start_panic_loop,
         )
         start_ingress_server(
             lambda: build_sidebar_monitor_state(load_options()),
@@ -3079,8 +3086,15 @@ def main():
                 "toggle": lambda eid, en: set_auto_ip_toggle(eid, en, log_fn=log),
                 "scan": lambda: auto_find_ip_using_mac_add(trigger="manual", log_fn=log),
             },
+            panic_api={
+                "get_status": lambda: get_panic_status(load_options()),
+                "save_config": lambda payload: save_panic_settings(payload, log_fn=log),
+                "toggle": lambda slot_num, turn_on: set_panic_slot_state(slot_num, turn_on, load_options, log_fn=log),
+                "reset_all": lambda: reset_all_panic_slots(load_options, log_fn=log),
+            },
         )
         start_auto_ip_loop(lambda: bool(_activation_state.get("activated", False)), log_fn=log, interval=60)
+        start_panic_loop(lambda: bool(_activation_state.get("activated", False)), load_options, log_fn=log)
     except Exception as e:
         log(f"[!] Could not start Ingress UI / Auto IP Engine: {e}")
 

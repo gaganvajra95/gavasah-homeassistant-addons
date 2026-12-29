@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.14] - 2026-12-30
+### Added
+- **Panic Alert System Tab (Add-on Sidebar UI)**: Added a dedicated `Panic Alert System` view with 10 editable slot/entity configurations (`input_boolean.gavasah_panic_slot_1..10`), 10 customizable emergency WhatsApp messages (one per entity), live panic toggles with `Reset All OFF`, broadcast dispatch history, and 10 private emergency mobile notification number slots.
+- **Native Home Assistant Panic Entities & Real-Time Triggering**: Automatically creates and syncs all 10 separate `input_boolean.gavasah_panic_slot_1..10` helpers (`Panic Alert - <Room/Label>`) over HA WebSocket/REST APIs and monitors state transitions continuously (`panic_alert_manager.py`). When any of the 10 entities is triggered ON (from HA dashboards, KNX automations, or the add-on UI), that entity's custom emergency message is broadcast via WhatsApp simultaneously to all configured numbers in the 10 emergency contact slots.
+- **Strict Emergency Recipient Isolation**: Panic triggers route exclusively via `POST /api/panic_alert` to the gateway's 10 configured emergency mobile numbers and never notify dealers, integrators, or manufacturer contacts.
+
 ## [1.5.13] - 2026-12-29
 ### Changed
 - Increased Autonomous Self-Healing Engine local remediation cooldown (`HEALING_COOLDOWN_SEC`) from `60s` to `300s` (5 minutes between attempts) to survive multi-minute coordinator/Wi-Fi dropouts before escalating.
