@@ -42,9 +42,9 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.11"
+ADDON_VERSION = "1.5.13"
 MAX_HEALING_ATTEMPTS = 5
-HEALING_COOLDOWN_SEC = 60
+HEALING_COOLDOWN_SEC = 300
 STABILIZATION_SEC = 300
 
 UNMONITORED_CACHE_FILE = "/data/unmonitored_integrations.json"
@@ -823,7 +823,7 @@ def execute_subsystem_remediation(subsystem, tech_data, opts, attempt_num):
 def run_autonomous_self_healing_engine(tech_data, opts):
     """
     Autonomous Self-Healing Engine:
-    Monitors all subsystems and executes up to 5 self-remediation attempts with a 60-second
+    Monitors all subsystems and executes up to 5 self-remediation attempts with a 5-minute (300s)
     cooldown before escalating alarms to Integrator, Dealer, or Manufacturer HQ.
     When 5 attempts are exhausted, cleanly unloads failing config entries in Home Assistant Core
     to halt Core's infinite background retry loop, and locks state persistently in /data.
@@ -2413,7 +2413,7 @@ def collect_telemetry(opts):
     # Multi-Technology Subsystems Discovery (KNX, Multi-Zigbee2MQTT, Lutron, Matter, CoolMaster, Core Integrations)
     tech_data = detect_all_technologies(opts, filter_muted=True)
 
-    # Autonomous Self-Healing Engine (5 Attempts, 60s cooldown before cloud escalation)
+    # Autonomous Self-Healing Engine (5 Attempts, 300s cooldown before cloud escalation)
     tech_data = run_autonomous_self_healing_engine(tech_data, opts)
     # Edge-level mute privacy: never transmit muted subsystems or disabled healing entries to cloud telemetry
     unmon_edge = set(get_unmonitored_integrations())
@@ -2490,7 +2490,7 @@ def collect_telemetry(opts):
         "ssh_public_key": pubkey,
         "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
         "system": {
-            "addon_version": ADDON_VERSION,
+            "addon_version": addon_self.get("version") if isinstance(addon_self, dict) and addon_self.get("version") else ADDON_VERSION,
             "addon_latest_version": addon_self.get("version_latest") if isinstance(addon_self, dict) and addon_self.get("version_latest") else ADDON_VERSION,
             "addon_update_available": bool(addon_self.get("update_available")) if isinstance(addon_self, dict) else False,
             "core_version": core_info.get("version", "Unknown") if isinstance(core_info, dict) else "Unknown",

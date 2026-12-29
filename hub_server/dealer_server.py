@@ -13512,7 +13512,7 @@ All active sessions for this integrator will be terminated immediately.` : '';
                                         <span style="background: rgba(234, 179, 8, 0.2); color: #facc15; border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: 700;">Attempt ${shSub.attempts || 1} / 5</span>
                                     </div>
                                     <div style="font-size: 11px; color: #cbd5e1; margin-bottom: 4px;"><strong>Remediation Action:</strong> ${escapeHtml(shSub.last_action || 'Executing auto-recovery reload')}</div>
-                                    <div style="font-size: 10px; color: #94a3b8;">Cooldown delay: 60s between attempts. Alarms to dealers/integrators are suppressed while healing.</div>
+                                    <div style="font-size: 10px; color: #94a3b8;">Cooldown delay: ${escapeHtml(String((shSub && shSub.cooldown_sec) || (shData && shData.cooldown_sec) || 300))}s between attempts. Alarms to dealers/integrators are suppressed while healing.</div>
                                 </div>
                             `;
                         } else if (shSub && (shSub.status === 'exhausted' || shSub.status === 'escalated' || (shSub.attempts || 0) >= 5)) {

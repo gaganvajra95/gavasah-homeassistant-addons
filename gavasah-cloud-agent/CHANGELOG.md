@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.13] - 2026-12-29
+### Changed
+- Increased Autonomous Self-Healing Engine local remediation cooldown (`HEALING_COOLDOWN_SEC`) from `60s` to `300s` (5 minutes between attempts) to survive multi-minute coordinator/Wi-Fi dropouts before escalating.
+
+### Fixed
+- Synced reported `ADDON_VERSION` (`1.5.13`) and read installed add-on version dynamically from Supervisor (`addons/self/info`) so gateways do not trigger false add-on auto-update loops.
+
 ## [1.5.12] - 2026-12-06
 ### Added
 - Remote LAN **1:1 NAT** (`NETMAP` `10.99.<slot>.0/24` ↔ local LAN + `MASQUERADE`) and `lan_relay.py` WireGuard-authenticated UDP multicast/broadcast LAN discovery relay (`KNX`, `mDNS`, `SSDP`, `BACnet`, `Art-Net`) for the **Gavasah Desktop Command Center**.
