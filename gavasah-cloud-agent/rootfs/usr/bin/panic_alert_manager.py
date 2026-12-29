@@ -6,6 +6,7 @@ and 10 isolated emergency mobile notification slots.
 Alerts triggered here dispatch ONLY to the 10 gateway-configured numbers
 and never notify dealers, integrators, or manufacturer contacts.
 """
+import concurrent.futures
 import datetime
 import json
 import os
@@ -103,6 +104,7 @@ def _default_config():
                 "entity_id": f"input_boolean.gavasah_panic_slot_{i}",
                 "ha_id": "",
                 "enabled": True,
+                "audio_devices": [],
             }
             for i in range(1, NUM_SLOTS + 1)
         ],
@@ -135,6 +137,15 @@ def load_panic_config():
             else:
                 msg = raw_msg
             eid = str(cur.get("entity_id") or dflt["entity_id"]).strip()
+            raw_audio = cur.get("audio_devices")
+            audio_list = []
+            if isinstance(raw_audio, list):
+                seen_a = set()
+                for a in raw_audio:
+                    ae = str(a or "").strip()
+                    if ae and ae not in seen_a:
+                        seen_a.add(ae)
+                        audio_list.append(ae)
             merged_slots.append({
                 "slot": i,
                 "room_name": rname,
@@ -142,6 +153,7 @@ def load_panic_config():
                 "entity_id": eid,
                 "ha_id": str(cur.get("ha_id") or "").strip(),
                 "enabled": bool(cur.get("enabled", True)),
+                "audio_devices": audio_list,
             })
 
         raw_contacts = {int(c.get("slot")): c for c in (raw.get("contacts") or []) if isinstance(c, dict) and c.get("slot")}
@@ -349,6 +361,312 @@ def _get_live_entity_map():
     return {s.get("entity_id"): s for s in states if isinstance(s, dict) and s.get("entity_id")}
 
 
+_AUDIBLE_SWITCH_RE = re.compile(r"(bell|chime|siren|buzzer|horn|strobe|alarm|ringer|sounder|speaker)", re.I)
+_NON_AUDIBLE_NOISE_RE = re.compile(r"(child_lock|indicator|status_led|backlight|mute|schedule|auto_ip|_enable$|_enabled$)", re.I)
+_AUDIO_SCRIPT_RE = re.compile(r"(panic|alarm|siren|chime|bell|announce|tts|alert|sound)", re.I)
+
+
+def _inspect_ha_audio_capabilities(states_list=None, services_list=None):
+    """Collects HA service & entity capabilities (TTS engines, Alexa notify, media players, sirens, bells)."""
+    if states_list is None:
+        ok_st, raw_st = _ha_http("core/api/states")
+        states_list = raw_st if (ok_st and isinstance(raw_st, list)) else []
+    if services_list is None:
+        ok_sv, raw_sv = _ha_http("core/api/services")
+        services_list = raw_sv if (ok_sv and isinstance(raw_sv, list)) else []
+
+    tts_entities = []
+    tts_speak = False
+    tts_say_services = []
+    notify_services = []
+    has_alexa_notify = False
+    alexa_slugs = set()
+
+    for st in states_list:
+        if not isinstance(st, dict):
+            continue
+        eid = str(st.get("entity_id") or "")
+        if eid.startswith("tts.") and str(st.get("state") or "").lower() != "unavailable":
+            tts_entities.append(eid)
+
+    for dom_entry in services_list:
+        if not isinstance(dom_entry, dict):
+            continue
+        dom = str(dom_entry.get("domain") or "").strip().lower()
+        svcs = dom_entry.get("services") or {}
+        if not isinstance(svcs, dict):
+            continue
+        if dom == "tts":
+            if "speak" in svcs:
+                tts_speak = True
+            for sname in svcs.keys():
+                if sname.endswith("_say"):
+                    tts_say_services.append(sname)
+        elif dom == "notify":
+            for sname in svcs.keys():
+                notify_services.append(sname)
+                if sname == "alexa_media":
+                    has_alexa_notify = True
+                elif sname.startswith("alexa_media_"):
+                    has_alexa_notify = True
+                    alexa_slugs.add(sname[len("alexa_media_"):].lower())
+
+    return {
+        "states": states_list,
+        "tts_entities": tts_entities,
+        "tts_speak": tts_speak,
+        "tts_say_services": tts_say_services,
+        "notify_services": notify_services,
+        "has_alexa_notify": has_alexa_notify,
+        "alexa_slugs": alexa_slugs,
+    }
+
+
+def discover_audible_devices(states_list=None, services_list=None):
+    """
+    Lists all Home Assistant entities/services on the gateway that can play
+    audible emergency notifications automatically (speakers/media_player, Alexa,
+    sirens, smart bells/chimes, and alert scripts/notify targets).
+    """
+    caps = _inspect_ha_audio_capabilities(states_list=states_list, services_list=services_list)
+    devices = []
+    seen = set()
+    mp_slugs = set()
+
+    for st in caps["states"]:
+        if not isinstance(st, dict):
+            continue
+        eid = str(st.get("entity_id") or "").strip()
+        if not eid or "." not in eid or eid.startswith("input_boolean.gavasah_panic_slot_"):
+            continue
+        domain, obj_slug = eid.split(".", 1)
+        attrs = st.get("attributes") or {}
+        fname = str(attrs.get("friendly_name") or eid).strip()
+        state_val = str(st.get("state") or "unknown").lower()
+
+        kind = None
+        method = None
+        order = 9
+
+        if domain == "media_player":
+            mp_slugs.add(obj_slug.lower())
+            is_alexa = (
+                obj_slug.lower() in caps["alexa_slugs"]
+                or "alexa" in eid.lower()
+                or "echo" in eid.lower()
+                or "alexa_media" in str(attrs).lower()
+            )
+            if is_alexa and caps["has_alexa_notify"]:
+                kind = "Alexa Speaker"
+                method = "alexa_tts"
+                order = 1
+            else:
+                dclass = str(attrs.get("device_class") or "").lower()
+                kind = "TV / Media" if dclass == "tv" else "Speaker / Media Player"
+                method = "media_tts"
+                order = 2
+        elif domain == "siren":
+            kind = "Siren / Alarm"
+            method = "siren"
+            order = 0
+        elif domain in ("switch", "button"):
+            combined = f"{eid} {fname}"
+            if _AUDIBLE_SWITCH_RE.search(combined) and not _NON_AUDIBLE_NOISE_RE.search(combined):
+                kind = "Bell / Chime" if re.search(r"(bell|chime|ringer)", combined, re.I) else "Alarm Switch"
+                method = domain
+                order = 3
+        elif domain == "script":
+            combined = f"{eid} {fname}"
+            if _AUDIO_SCRIPT_RE.search(combined):
+                kind = "Alert Script"
+                method = "script"
+                order = 4
+
+        if kind and eid not in seen:
+            seen.add(eid)
+            devices.append({
+                "entity_id": eid,
+                "name": fname,
+                "domain": domain,
+                "kind": kind,
+                "method": method,
+                "state": state_val,
+                "available": state_val not in ("unavailable", "unknown"),
+                "_order": order,
+            })
+
+    # Include standalone audio notify services without an identical media_player
+    for sname in caps["notify_services"]:
+        sl = sname.lower()
+        if sl.startswith("alexa_media_") or sl.startswith("tts_") or re.search(r"(speaker|announce|chime|siren)", sl):
+            tail = sl[len("alexa_media_"):] if sl.startswith("alexa_media_") else sl
+            if tail in mp_slugs:
+                continue
+            eid = f"notify.{sname}"
+            if eid not in seen:
+                seen.add(eid)
+                pretty = sname.replace("alexa_media_", "Alexa: ").replace("_", " ").title()
+                devices.append({
+                    "entity_id": eid,
+                    "name": pretty,
+                    "domain": "notify",
+                    "kind": "Alexa Announcement" if sl.startswith("alexa_media") else "Audio Notify",
+                    "method": "notify",
+                    "state": "ready",
+                    "available": True,
+                    "_order": 5,
+                })
+
+    devices.sort(key=lambda d: (d.get("_order", 9), (d.get("name") or "").lower()))
+    for d in devices:
+        d.pop("_order", None)
+    return devices
+
+
+def _dispatch_single_audible(eid, spoken_text, caps, device_meta=None):
+    """Plays an audible alert on one HA entity/service. Returns (ok, detail_str)."""
+    domain = eid.split(".", 1)[0].lower() if "." in eid else ""
+    obj_slug = eid.split(".", 1)[1] if "." in eid else eid
+
+    if domain == "siren":
+        ok, res = _ha_http("core/api/services/siren/turn_on", method="POST", payload={"entity_id": eid}, timeout=6)
+        return ok, ("Siren activated" if ok else str((res or {}).get("error") or "siren.turn_on failed"))
+
+    if domain == "switch":
+        ok, res = _ha_http("core/api/services/switch/turn_on", method="POST", payload={"entity_id": eid}, timeout=6)
+        return ok, ("Switch chime activated" if ok else str((res or {}).get("error") or "switch.turn_on failed"))
+
+    if domain == "button":
+        ok, res = _ha_http("core/api/services/button/press", method="POST", payload={"entity_id": eid}, timeout=6)
+        return ok, ("Bell/button pressed" if ok else str((res or {}).get("error") or "button.press failed"))
+
+    if domain == "script":
+        ok, res = _ha_http("core/api/services/script/turn_on", method="POST", payload={"entity_id": eid}, timeout=8)
+        return ok, ("Alert script executed" if ok else str((res or {}).get("error") or "script.turn_on failed"))
+
+    if domain == "notify":
+        is_alexa = "alexa_media" in obj_slug.lower()
+        payload = {"message": spoken_text, "data": {"type": "announce"}} if is_alexa else {"message": spoken_text}
+        ok, res = _ha_http(f"core/api/services/notify/{obj_slug}", method="POST", payload=payload, timeout=8)
+        if not ok and is_alexa:
+            ok, res = _ha_http(f"core/api/services/notify/{obj_slug}", method="POST", payload={"message": spoken_text}, timeout=8)
+        return ok, ("Audio notification sent" if ok else str((res or {}).get("error") or "notify failed"))
+
+    if domain == "media_player":
+        is_alexa = (
+            (device_meta and device_meta.get("method") == "alexa_tts")
+            or obj_slug.lower() in caps["alexa_slugs"]
+            or "alexa" in eid.lower()
+            or "echo" in eid.lower()
+        )
+        # 1. Alexa Media Player path
+        if is_alexa and caps["has_alexa_notify"]:
+            for atype in ("announce", "tts"):
+                ok, res = _ha_http(
+                    "core/api/services/notify/alexa_media",
+                    method="POST",
+                    payload={"message": spoken_text, "target": [eid], "data": {"type": atype}},
+                    timeout=8,
+                )
+                if ok:
+                    return True, f"Alexa {atype} announcement played"
+
+        # 2. Modern Home Assistant TTS (tts.speak)
+        if caps["tts_speak"] and caps["tts_entities"]:
+            # Best-effort volume raise before emergency TTS
+            _ha_http("core/api/services/media_player/volume_set", method="POST", payload={"entity_id": eid, "volume_level": 0.85}, timeout=3)
+            tts_eid = caps["tts_entities"][0]
+            ok, res = _ha_http(
+                "core/api/services/tts/speak",
+                method="POST",
+                payload={"entity_id": tts_eid, "media_player_entity_id": eid, "message": spoken_text, "cache": True},
+                timeout=8,
+            )
+            if ok:
+                return True, f"TTS spoken via {tts_eid}"
+
+        # 3. Legacy HA TTS services (google_translate_say / cloud_say / etc.)
+        preferred_says = sorted(
+            caps["tts_say_services"],
+            key=lambda s: (0 if "cloud" in s else (1 if "google" in s else 2), s),
+        )
+        for say_svc in preferred_says:
+            ok, res = _ha_http(
+                f"core/api/services/tts/{say_svc}",
+                method="POST",
+                payload={"entity_id": eid, "message": spoken_text},
+                timeout=8,
+            )
+            if ok:
+                return True, f"TTS spoken via tts.{say_svc}"
+
+        # 4. Final fallback via Alexa notify even if entity name was renamed
+        if caps["has_alexa_notify"]:
+            ok, res = _ha_http(
+                "core/api/services/notify/alexa_media",
+                method="POST",
+                payload={"message": spoken_text, "target": [eid], "data": {"type": "tts"}},
+                timeout=8,
+            )
+            if ok:
+                return True, "Alexa TTS played"
+
+        return False, "No compatible TTS or Alexa service available in Home Assistant"
+
+    return False, f"Unsupported audible domain: {domain}"
+
+
+def trigger_audible_notifications(slot_obj, house_name, log_fn=None):
+    """Plays audible alarms/announcements across all selected devices for the triggered room."""
+    raw_sel = slot_obj.get("audio_devices") or []
+    selected = []
+    seen = set()
+    for a in raw_sel:
+        ae = str(a or "").strip()
+        if ae and ae not in seen:
+            seen.add(ae)
+            selected.append(ae)
+
+    if not selected:
+        return {"requested": 0, "played": 0, "results": []}
+
+    room_name = slot_obj.get("room_name") or f"Room {slot_obj.get('slot')}"
+    msg_core = str(slot_obj.get("message") or "").strip() or _default_message(room_name)
+    if room_name.lower() in msg_core.lower():
+        spoken = f"Emergency alert at {house_name}. {msg_core}"
+    else:
+        spoken = f"Emergency alert for {room_name} at {house_name}. {msg_core}"
+
+    caps = _inspect_ha_audio_capabilities()
+    discovered_map = {d["entity_id"]: d for d in discover_audible_devices(states_list=caps["states"], services_list=None)}
+
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(selected))) as pool:
+        futs = {
+            pool.submit(_dispatch_single_audible, eid, spoken, caps, discovered_map.get(eid)): eid
+            for eid in selected
+        }
+        for fut in concurrent.futures.as_completed(futs):
+            eid = futs[fut]
+            try:
+                ok, detail = fut.result()
+            except Exception as ex:
+                ok, detail = False, str(ex)
+            results.append({"entity_id": eid, "ok": ok, "detail": detail})
+
+    played = sum(1 for r in results if r["ok"])
+    if log_fn:
+        log_fn(f"[{'✓' if played else '!'}] [Panic Audio] Room '{room_name}': {played}/{len(selected)} audible device(s) triggered.")
+    return {"requested": len(selected), "played": played, "results": results}
+
+
+def _silence_slot_sirens(slot_obj):
+    """Silences any selected siren entities when a panic slot is turned OFF."""
+    for eid in (slot_obj.get("audio_devices") or []):
+        if str(eid).startswith("siren."):
+            _ha_http("core/api/services/siren/turn_off", method="POST", payload={"entity_id": eid}, timeout=5)
+
+
 def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", default_house_name="", log_fn=None):
     """
     Dispatches an emergency WhatsApp alert ONLY to the gateway's 10 emergency
@@ -357,6 +675,14 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", default_
     """
     cfg = load_panic_config()
     house_name, _, _ = _resolve_house_name(cfg, opts, default_house_name=default_house_name)
+
+    # Launch audible alerts on selected local speakers/sirens immediately in parallel with WAN WhatsApp
+    audio_future = None
+    audio_pool = None
+    if slot_obj.get("audio_devices"):
+        audio_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        audio_future = audio_pool.submit(trigger_audible_notifications, slot_obj, house_name, log_fn)
+
     raw_recipients = []
     seen = set()
     for c in cfg["contacts"]:
@@ -372,7 +698,27 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", default_
     slot_num = int(slot_obj.get("slot") or 0)
     custom_message = str(slot_obj.get("message") or "").strip() or _default_message(room_name)
 
+    def _collect_audio():
+        if not audio_future:
+            return {"requested": 0, "played": 0, "results": []}
+        try:
+            return audio_future.result(timeout=15)
+        except Exception as ex:
+            return {"requested": len(slot_obj.get("audio_devices") or []), "played": 0, "results": [{"error": str(ex)}]}
+        finally:
+            if audio_pool:
+                audio_pool.shutdown(wait=False)
+
     if not raw_recipients:
+        audio_res = _collect_audio()
+        if audio_res["requested"] > 0 and audio_res["played"] > 0:
+            st_label = "sent"
+            detail = f"Audible alerts played on {audio_res['played']}/{audio_res['requested']} device(s) (no WhatsApp numbers configured)."
+        else:
+            st_label = "no_contacts"
+            detail = "Panic triggered, but no emergency mobile numbers are saved yet in the 10 contact slots."
+            if audio_res["requested"] > 0:
+                detail += f" Audio: {audio_res['played']}/{audio_res['requested']} played."
         rec = {
             "ts": now_ts,
             "slot": slot_num,
@@ -383,12 +729,14 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", default_
             "trigger_source": trigger_source,
             "recipients_count": 0,
             "sent_count": 0,
-            "status": "no_contacts",
-            "detail": "Panic triggered, but no emergency mobile numbers are saved yet in the 10 contact slots.",
+            "audio_requested": audio_res["requested"],
+            "audio_played": audio_res["played"],
+            "status": st_label,
+            "detail": detail,
         }
         _record_panic_event(rec)
         if log_fn:
-            log_fn(f"[!] [Panic Alert] {house_name} / Slot {slot_num} '{room_name}' triggered, but 0 emergency mobile numbers configured.")
+            log_fn(f"[!] [Panic Alert] {house_name} / Slot {slot_num} '{room_name}' -> {detail}")
         return rec
 
     client_id = str((opts or {}).get("client_id") or "").strip()
@@ -430,13 +778,18 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", default_
         except Exception as ex:
             last_err = str(ex)
 
+    audio_res = _collect_audio()
     sent_cnt = int(hub_res.get("sent_count") or 0) if ok_hub else 0
-    st_label = "sent" if (ok_hub and sent_cnt > 0) else "error"
-    detail = (
-        f"WhatsApp emergency alert sent to {sent_cnt}/{len(raw_recipients)} configured mobile number(s)."
+    st_label = "sent" if ((ok_hub and sent_cnt > 0) or audio_res["played"] > 0) else "error"
+    wa_detail = (
+        f"WhatsApp sent to {sent_cnt}/{len(raw_recipients)} number(s)"
         if ok_hub and sent_cnt > 0
-        else (hub_res.get("error") or last_err or "WhatsApp gateway offline or failed to send")
+        else (hub_res.get("error") or last_err or "WhatsApp offline/failed")
     )
+    if audio_res["requested"] > 0:
+        detail = f"{wa_detail} | Audible alerts: {audio_res['played']}/{audio_res['requested']} device(s)"
+    else:
+        detail = wa_detail + "."
 
     rec = {
         "ts": now_ts,
@@ -448,6 +801,8 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", default_
         "trigger_source": trigger_source,
         "recipients_count": len(raw_recipients),
         "sent_count": sent_cnt,
+        "audio_requested": audio_res["requested"],
+        "audio_played": audio_res["played"],
         "status": st_label,
         "detail": detail,
     }
@@ -476,6 +831,8 @@ def _handle_panic_transition(slot_obj, new_state, opts, source="ha_state_change"
         prev = _LAST_ENTITY_STATES.get(eid)
         _LAST_ENTITY_STATES[eid] = new_state
         if new_state != "on":
+            if new_state == "off":
+                _silence_slot_sirens(slot_obj)
             return None
         if not slot_obj.get("enabled", True):
             return None
@@ -515,12 +872,14 @@ def get_panic_status(opts=None, default_house_name=""):
         })
 
     configured_contacts = sum(1 for c in cfg["contacts"] if c.get("enabled", True) and len(normalize_phone(c.get("phone"))) >= 10)
+    avail_audio = discover_audible_devices(states_list=list(live_map.values()) if live_map else None)
     return {
         "house_name": house_name,
         "dealer_house_name": dealer_house_name,
         "house_name_overridden": house_overridden,
         "slots": enriched_slots,
         "contacts": cfg["contacts"],
+        "available_audio_devices": avail_audio,
         "history": st.get("history", []),
         "active_count": active_count,
         "configured_contacts": configured_contacts,
@@ -558,6 +917,15 @@ def save_panic_settings(payload, opts=None, default_house_name="", log_fn=None):
                         s["message"] = msg
                 elif room_changed and (not s.get("message") or s.get("message") == _default_message(old_rname)):
                     s["message"] = _default_message(s["room_name"])
+                if "audio_devices" in upd and isinstance(upd["audio_devices"], list):
+                    clean_audio = []
+                    seen_a = set()
+                    for ae in upd["audio_devices"]:
+                        aes = str(ae or "").strip()[:120]
+                        if aes and aes not in seen_a:
+                            seen_a.add(aes)
+                            clean_audio.append(aes)
+                    s["audio_devices"] = clean_audio
                 if "enabled" in upd:
                     s["enabled"] = bool(upd["enabled"])
 
@@ -646,6 +1014,7 @@ def reset_all_panic_slots(load_opts_fn=None, default_house_name="", log_fn=None)
             )
         with _DEDUP_LOCK:
             _LAST_ENTITY_STATES[eid] = "off"
+        _silence_slot_sirens(s)
     opts = load_opts_fn() if callable(load_opts_fn) else {}
     return True, {"ok": True, **get_panic_status(opts, default_house_name=default_house_name)}
 

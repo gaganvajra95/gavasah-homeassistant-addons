@@ -19642,7 +19642,7 @@ WATCHDOG_INITIALIZED = False
 OLLAMA_BASE_URL = 'http://192.168.6.185:11434'
 COPILOT_CTX_LEN = 12288  # Shared fixed context across all callers so 10.47GB VRAM KV cache stays pinned 100% on RTX 3060
 CACHED_COPILOT_MODEL = {'name': 'gavasah-copilot:latest', 'checked_at': 0}
-CACHED_MASTER_ADDON_VERSION = {'version': '1.5.16', 'checked_at': 0}
+CACHED_MASTER_ADDON_VERSION = {'version': '1.5.17', 'checked_at': 0}
 
 
 def get_master_addon_version():
@@ -19690,7 +19690,7 @@ def get_master_addon_version():
         except Exception:
             pass
 
-    ver = resolved or CACHED_MASTER_ADDON_VERSION.get('version') or '1.5.16'
+    ver = resolved or CACHED_MASTER_ADDON_VERSION.get('version') or '1.5.17'
     CACHED_MASTER_ADDON_VERSION = {'version': ver, 'checked_at': now}
     return ver
 

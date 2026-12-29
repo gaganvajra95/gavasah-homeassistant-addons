@@ -277,6 +277,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .panic-input:focus, .panic-textarea:focus { border-color: var(--cyan); }
   .switch.danger-switch input:checked + .slider { background: var(--red); box-shadow: 0 0 10px rgba(239,68,68,0.55); }
   .nav-badge.alert-on { background: rgba(239,68,68,0.22); color: #fecaca; border: 1px solid rgba(239,68,68,0.45); }
+  .audio-wrap { margin-top: 8px; padding-top: 8px; border-top: 1px dashed rgba(148,163,184,0.2); }
+  .audio-selected-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+  .audio-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 7px;
+    background: rgba(34, 211, 238, 0.12); border: 1px solid rgba(34, 211, 238, 0.32);
+    color: #cffafe; font-size: 11.5px; line-height: 1.3;
+  }
+  .audio-chip-kind { color: #94a3b8; font-size: 10.5px; }
+  .audio-chip-rm {
+    background: none; border: none; color: #fca5a5; cursor: pointer; font-weight: 700;
+    padding: 0 2px; font-size: 12px; line-height: 1;
+  }
+  .audio-chip-rm:hover { color: #ef4444; }
+  .audio-picker-panel {
+    margin-top: 8px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px; max-height: 210px; overflow-y: auto;
+  }
+  .audio-opt {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 6px; border-radius: 6px; cursor: pointer; font-size: 12px;
+  }
+  .audio-opt:hover { background: rgba(148,163,184,0.08); }
+  .audio-opt-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .audio-opt-left input { width: 15px; height: 15px; accent-color: var(--cyan); cursor: pointer; flex-shrink: 0; }
 
   @media (max-width: 780px) {
     .layout { flex-direction: column; }
@@ -305,6 +329,8 @@ let latestPanicData = null;
 let panicDraft = null;
 let panicDirty = false;
 let panicSaving = false;
+let openAudioPickerSlot = null;
+let audioPickerFilter = '';
 
 function setTab(tab) {
   activeTab = tab;
@@ -728,6 +754,7 @@ function syncPanicDraftFromServer(pdata, forceReset) {
         message: s.message || '',
         entity_id: s.entity_id || ('input_boolean.gavasah_panic_slot_' + s.slot),
         enabled: s.enabled !== false,
+        audio_devices: Array.isArray(s.audio_devices) ? [...s.audio_devices] : [],
       })),
       contacts: (pdata.contacts || []).map(c => ({
         slot: c.slot,
@@ -737,6 +764,118 @@ function syncPanicDraftFromServer(pdata, forceReset) {
       })),
     };
     if (forceReset) panicDirty = false;
+  }
+}
+
+function audioKindIcon(kind) {
+  const k = String(kind || '').toLowerCase();
+  if (k.includes('siren') || k.includes('alarm')) return '🚨';
+  if (k.includes('bell') || k.includes('chime')) return '🔔';
+  if (k.includes('script')) return '⚡';
+  return '🔊';
+}
+
+function getAvailableAudioMap() {
+  const m = {};
+  ((latestPanicData && latestPanicData.available_audio_devices) || []).forEach(d => {
+    m[d.entity_id] = d;
+  });
+  return m;
+}
+
+function renderSlotAudioChipsHtml(slotItem) {
+  const sel = (slotItem && slotItem.audio_devices) || [];
+  const devMap = getAvailableAudioMap();
+  if (!sel.length) {
+    return `<span style="font-size:11px;color:var(--muted);">No audible speaker/siren selected</span>`;
+  }
+  return sel.map(eid => {
+    const dev = devMap[eid];
+    const name = dev ? dev.name : eid;
+    const kind = dev ? dev.kind : (eid.split('.')[0] || 'device');
+    return `
+      <span class="audio-chip" title="${esc(eid)}">
+        <span>${audioKindIcon(kind)}</span>
+        <b>${esc(name)}</b>
+        <span class="audio-chip-kind">${esc(kind)}</span>
+        <button type="button" class="audio-chip-rm" title="Remove device"
+                onclick="togglePanicAudioDevice(${slotItem.slot}, '${esc(eid)}', false)">✕</button>
+      </span>`;
+  }).join('');
+}
+
+function toggleAudioPicker(slotNum) {
+  openAudioPickerSlot = (Number(openAudioPickerSlot) === Number(slotNum)) ? null : Number(slotNum);
+  audioPickerFilter = '';
+  renderMainPane(true);
+}
+
+function setAudioPickerFilter(val) {
+  audioPickerFilter = val || '';
+  renderAudioPickerRows(openAudioPickerSlot);
+}
+
+function renderAudioPickerRows(slotNum) {
+  const box = document.getElementById('panic-audio-opts-' + slotNum);
+  if (!box || !panicDraft) return;
+  const item = panicDraft.slots.find(s => Number(s.slot) === Number(slotNum));
+  const selSet = new Set((item && item.audio_devices) || []);
+  const allDevs = (latestPanicData && latestPanicData.available_audio_devices) || [];
+  const q = audioPickerFilter.trim().toLowerCase();
+  const filtered = q
+    ? allDevs.filter(d => (d.name || '').toLowerCase().includes(q) || (d.entity_id || '').toLowerCase().includes(q) || (d.kind || '').toLowerCase().includes(q))
+    : allDevs;
+  if (!filtered.length) {
+    box.innerHTML = `<div style="font-size:12px;color:var(--muted);padding:6px;">${allDevs.length ? 'No matching audible devices.' : 'No speakers, Alexa, sirens, or bell devices found in Home Assistant.'}</div>`;
+    return;
+  }
+  box.innerHTML = filtered.map(d => {
+    const chk = selSet.has(d.entity_id);
+    const stCol = d.available ? 'var(--green)' : 'var(--amber)';
+    return `
+      <label class="audio-opt" title="${esc(d.entity_id)}">
+        <span class="audio-opt-left">
+          <input type="checkbox" ${chk ? 'checked' : ''}
+                 onchange="togglePanicAudioDevice(${slotNum}, '${esc(d.entity_id)}', this.checked)" />
+          <span>${audioKindIcon(d.kind)} <b>${esc(d.name)}</b></span>
+          <span class="tag">${esc(d.kind)}</span>
+        </span>
+        <span class="mono" style="font-size:10.5px;color:${stCol};white-space:nowrap;">${esc(d.state)}</span>
+      </label>`;
+  }).join('');
+}
+
+function togglePanicAudioDevice(slotNum, entityId, isSelected) {
+  if (!panicDraft) return;
+  const item = panicDraft.slots.find(s => Number(s.slot) === Number(slotNum));
+  if (!item) return;
+  const list = Array.isArray(item.audio_devices) ? [...item.audio_devices] : [];
+  const idx = list.indexOf(entityId);
+  if (isSelected && idx === -1) list.push(entityId);
+  if (!isSelected && idx !== -1) list.splice(idx, 1);
+  item.audio_devices = list;
+  panicDirty = true;
+  updatePanicDirtyBadge();
+
+  const chipsEl = document.getElementById('panic-audio-chips-' + slotNum);
+  if (chipsEl) chipsEl.innerHTML = renderSlotAudioChipsHtml(item);
+  const btnEl = document.getElementById('panic-audio-btn-' + slotNum);
+  const totalAvail = ((latestPanicData && latestPanicData.available_audio_devices) || []).length;
+  const isOpen = Number(openAudioPickerSlot) === Number(slotNum);
+  if (btnEl) btnEl.textContent = (isOpen ? '▲ Hide Audible Devices' : '+ Select Audible Devices') + ' (' + list.length + '/' + totalAvail + ')';
+  if (isOpen) renderAudioPickerRows(slotNum);
+}
+
+async function refreshPanicAudioDevices() {
+  try {
+    const r = await fetch('api/panic/status?t=' + Date.now());
+    const fresh = await r.json();
+    if (!latestPanicData) latestPanicData = fresh;
+    else latestPanicData.available_audio_devices = fresh.available_audio_devices || [];
+    renderMainPane(true);
+    showToast('Found ' + (latestPanicData.available_audio_devices || []).length + ' audible device(s)');
+  } catch (e) {
+    showToast('Refresh error: ' + e.message);
   }
 }
 
@@ -954,6 +1093,29 @@ function renderPanicTab(data, pdata) {
     const live = liveBySlot[s.slot] || {};
     const isOn = live.state === 'on';
     const lastTs = live.last_triggered_ts ? fmtAge(live.last_triggered_ts) : 'Never';
+    const allAudio = (p.available_audio_devices || []);
+    const selAudio = s.audio_devices || [];
+    const isPickerOpen = Number(openAudioPickerSlot) === Number(s.slot);
+    const devMap = getAvailableAudioMap();
+    const q = audioPickerFilter.trim().toLowerCase();
+    const filteredAudio = q
+      ? allAudio.filter(d => (d.name || '').toLowerCase().includes(q) || (d.entity_id || '').toLowerCase().includes(q) || (d.kind || '').toLowerCase().includes(q))
+      : allAudio;
+    const pickerOptsHtml = filteredAudio.length ? filteredAudio.map(d => {
+      const chk = selAudio.includes(d.entity_id);
+      const stCol = d.available ? 'var(--green)' : 'var(--amber)';
+      return `
+        <label class="audio-opt" title="${esc(d.entity_id)}">
+          <span class="audio-opt-left">
+            <input type="checkbox" ${chk ? 'checked' : ''}
+                   onchange="togglePanicAudioDevice(${s.slot}, '${esc(d.entity_id)}', this.checked)" />
+            <span>${audioKindIcon(d.kind)} <b>${esc(d.name)}</b></span>
+            <span class="tag">${esc(d.kind)}</span>
+          </span>
+          <span class="mono" style="font-size:10.5px;color:${stCol};white-space:nowrap;">${esc(d.state)}</span>
+        </label>`;
+    }).join('') : `<div style="font-size:12px;color:var(--muted);padding:6px;">${allAudio.length ? 'No matching audible devices.' : 'No speakers, Alexa, sirens, or bell devices discovered yet.'}</div>`;
+
     return `
       <tr>
         <td style="white-space:nowrap;">
@@ -966,10 +1128,22 @@ function renderPanicTab(data, pdata) {
                  oninput="editPanicSlotField(${s.slot}, 'room_name', this.value)" />
           <div style="font-size:11px;color:var(--muted);margin-top:4px;">Last fired: ${esc(lastTs)}</div>
         </td>
-        <td style="min-width:290px;">
+        <td style="min-width:320px;">
           <textarea id="panic-msg-${s.slot}" class="panic-textarea" maxlength="400"
                     placeholder="Emergency WhatsApp message sent to all 10 mobile numbers when triggered..."
                     oninput="editPanicSlotField(${s.slot}, 'message', this.value)">${esc(s.message || '')}</textarea>
+          <div class="audio-wrap">
+            <div style="font-size:11px;font-weight:700;color:var(--cyan);margin-bottom:4px;">🔊 Audible Notification Devices (Auto-Played When Triggered):</div>
+            <div id="panic-audio-chips-${s.slot}" class="audio-selected-list">${renderSlotAudioChipsHtml(s)}</div>
+            <button id="panic-audio-btn-${s.slot}" type="button" class="filter-btn"
+                    onclick="toggleAudioPicker(${s.slot})">${isPickerOpen ? '▲ Hide Audible Devices' : '+ Select Audible Devices'} (${selAudio.length}/${allAudio.length})</button>
+            ${isPickerOpen ? `
+              <div class="audio-picker-panel">
+                ${allAudio.length > 5 ? `<input class="search-input" style="width:100%;margin-bottom:6px;padding:5px 8px;font-size:12px;" type="text" placeholder="Filter speakers, sirens, bells..." value="${esc(audioPickerFilter)}" oninput="setAudioPickerFilter(this.value)" />` : ''}
+                <div id="panic-audio-opts-${s.slot}">${pickerOptsHtml}</div>
+              </div>
+            ` : ''}
+          </div>
         </td>
         <td style="text-align:right;white-space:nowrap;">
           <div style="display:inline-flex;align-items:center;gap:10px;">
@@ -1084,8 +1258,8 @@ Please call or check on the home right away.</pre>
 
     <div class="section">
       <div class="section-title">
-        <span>1. 10 Separate Panic Entities &amp; 10 Custom Emergency Messages</span>
-        <span style="font-size:11px;color:var(--muted);text-transform:none;">Available in Home Assistant Dashboards, Automations &amp; KNX Buttons</span>
+        <span>1. 10 Separate Panic Entities, Messages &amp; Audible Notification Devices</span>
+        <button type="button" class="filter-btn" onclick="refreshPanicAudioDevices()">↻ Refresh Audio Devices (${(p.available_audio_devices || []).length})</button>
       </div>
       <div class="ip-table-wrap">
         <table class="ip-table">
@@ -1093,7 +1267,7 @@ Please call or check on the home right away.</pre>
             <tr>
               <th>Slot / HA Entity</th>
               <th>Editable Room / Entity Name</th>
-              <th>Emergency WhatsApp Message (Broadcast When Triggered)</th>
+              <th>Emergency WhatsApp Message &amp; Audible Devices</th>
               <th style="text-align:right;">Live Panic Toggle</th>
             </tr>
           </thead>
@@ -1256,7 +1430,7 @@ async function loadPanic(forceUiRender) {
     updateSidePanicBadge();
     if (activeTab === 'panic') {
       const ae = document.activeElement;
-      const editingPanic = panicDirty || (ae && (ae.classList.contains('panic-input') || ae.classList.contains('panic-textarea')));
+      const editingPanic = panicDirty || openAudioPickerSlot !== null || (ae && (ae.classList.contains('panic-input') || ae.classList.contains('panic-textarea') || ae.classList.contains('search-input')));
       if (forceUiRender && !editingPanic) {
         renderMainPane(true);
       } else if (editingPanic) {

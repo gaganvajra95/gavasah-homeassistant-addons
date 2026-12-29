@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.17] - 2026-12-30
+### Added
+- **Per-Room Audible Notification Devices (`panic_alert_manager.py` & `ingress_ui.py`)**: Automatically discovers all Home Assistant audible alert devices (`media_player.*` speakers/TVs, Alexa speakers via `notify.alexa_media`, `siren.*`, chime/bell/buzzer switches/buttons, and alert scripts/notify targets). Each room now lists all available devices via an interactive multi-select picker, keeps every selected device visibly pinned as a removable badge on that room row, and automatically triggers TTS/Alexa announcements, sirens, and chimes in parallel when triggered (silencing selected `siren.*` entities on Reset OFF).
+
 ## [1.5.16] - 2026-12-30
 ### Changed
 - **Instant Room Name -> Emergency Message Sync**: Changing any slot's **Editable Room / Entity Name** immediately updates its **Emergency WhatsApp Message** field live while typing (plus the Sample WhatsApp Preview when Slot 1 changes), while preserving purely manual custom messages that do not reference the room name.
