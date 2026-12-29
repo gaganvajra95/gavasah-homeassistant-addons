@@ -329,6 +329,11 @@ let latestPanicData = null;
 let panicDraft = null;
 let panicDirty = false;
 let panicSaving = false;
+let panicRevision = 0;
+let panicSavedRevision = 0;
+let panicAutoSaveTimer = null;
+let panicSaveState = 'saved'; // 'saved' | 'saving' | 'error'
+let panicLastSaveErr = '';
 let openAudioPickerSlot = null;
 let audioPickerFilter = '';
 
@@ -744,7 +749,7 @@ function renderMainPanePreserveFocus() {
 
 function syncPanicDraftFromServer(pdata, forceReset) {
   if (!pdata) return;
-  if (forceReset || !panicDraft || !panicDirty) {
+  if (forceReset || !panicDraft || (!panicDirty && panicRevision === panicSavedRevision && !panicSaving)) {
     panicDraft = {
       house_name: pdata.house_name || pdata.dealer_house_name || '',
       dealer_house_name: pdata.dealer_house_name || '',
@@ -763,7 +768,10 @@ function syncPanicDraftFromServer(pdata, forceReset) {
         enabled: c.enabled !== false,
       })),
     };
-    if (forceReset) panicDirty = false;
+    if (forceReset) {
+      panicDirty = false;
+      panicSavedRevision = panicRevision;
+    }
   }
 }
 
@@ -854,9 +862,6 @@ function togglePanicAudioDevice(slotNum, entityId, isSelected) {
   if (isSelected && idx === -1) list.push(entityId);
   if (!isSelected && idx !== -1) list.splice(idx, 1);
   item.audio_devices = list;
-  panicDirty = true;
-  updatePanicDirtyBadge();
-
   const chipsEl = document.getElementById('panic-audio-chips-' + slotNum);
   if (chipsEl) chipsEl.innerHTML = renderSlotAudioChipsHtml(item);
   const btnEl = document.getElementById('panic-audio-btn-' + slotNum);
@@ -864,6 +869,7 @@ function togglePanicAudioDevice(slotNum, entityId, isSelected) {
   const isOpen = Number(openAudioPickerSlot) === Number(slotNum);
   if (btnEl) btnEl.textContent = (isOpen ? '▲ Hide Audible Devices' : '+ Select Audible Devices') + ' (' + list.length + '/' + totalAvail + ')';
   if (isOpen) renderAudioPickerRows(slotNum);
+  markPanicModified(0);
 }
 
 async function refreshPanicAudioDevices() {
@@ -880,9 +886,94 @@ async function refreshPanicAudioDevices() {
 }
 
 function updatePanicDirtyBadge() {
-  const el = document.getElementById('panicUnsavedBanner');
-  if (el) el.style.display = panicDirty ? 'flex' : 'none';
+  const pill = document.getElementById('panicSavePill');
+  if (pill) {
+    if (panicSaveState === 'saving' || panicSaving) {
+      pill.textContent = '⏳ Auto-saving...';
+      pill.className = 'badge warn';
+    } else if (panicSaveState === 'error') {
+      pill.textContent = '⚠️ Save error — retry';
+      pill.className = 'badge err';
+    } else if (panicRevision > panicSavedRevision) {
+      pill.textContent = '⏳ Saving pending...';
+      pill.className = 'badge warn';
+    } else {
+      pill.textContent = '✓ Auto-saved';
+      pill.className = 'badge ok';
+    }
+  }
+  const errEl = document.getElementById('panicUnsavedBanner');
+  if (errEl) errEl.style.display = (panicSaveState === 'error') ? 'flex' : 'none';
 }
+
+function updatePanicInPlaceAfterSave(res) {
+  if (!res) return;
+  const cStat = document.getElementById('panicStatContacts');
+  if (cStat) cStat.textContent = (res.configured_contacts || 0) + ' / 10';
+  const hBadge = document.getElementById('panicHouseBadge');
+  if (hBadge) {
+    hBadge.textContent = res.house_name_overridden ? 'Custom Name Set' : 'Synced from Dealer Dashboard';
+    hBadge.className = 'badge ' + (res.house_name_overridden ? 'warn' : 'ok');
+  }
+  if (panicDraft && Array.isArray(panicDraft.contacts)) {
+    panicDraft.contacts.forEach(c => {
+      const cp = document.getElementById('panic-contact-pill-' + c.slot);
+      if (!cp) return;
+      const cleanLen = String(c.phone || '').replace(/[^0-9]/g, '').length;
+      if (!c.enabled) {
+        cp.className = 'badge warn';
+        cp.textContent = 'Disabled';
+      } else if (cleanLen >= 10) {
+        cp.className = 'badge ok';
+        cp.textContent = 'Ready';
+      } else {
+        cp.className = 'badge';
+        cp.style.cssText = 'background:rgba(148,163,184,0.12);color:var(--muted);';
+        cp.textContent = 'Empty';
+      }
+    });
+  }
+}
+
+function markPanicModified(debounceMs) {
+  panicRevision += 1;
+  panicDirty = true;
+  panicSaveState = 'saving';
+  updatePanicDirtyBadge();
+  if (panicAutoSaveTimer) {
+    clearTimeout(panicAutoSaveTimer);
+    panicAutoSaveTimer = null;
+  }
+  if (debounceMs === 0) {
+    savePanicSettings(true);
+  } else {
+    panicAutoSaveTimer = setTimeout(() => {
+      panicAutoSaveTimer = null;
+      savePanicSettings(true);
+    }, debounceMs || 450);
+  }
+}
+
+async function flushPanicAutoSave() {
+  if (panicAutoSaveTimer) {
+    clearTimeout(panicAutoSaveTimer);
+    panicAutoSaveTimer = null;
+  }
+  if (panicRevision > panicSavedRevision || panicDirty) {
+    await savePanicSettings(true);
+  }
+}
+
+window.addEventListener('beforeunload', () => {
+  if (panicDraft && (panicRevision > panicSavedRevision || panicDirty) && navigator.sendBeacon) {
+    try {
+      navigator.sendBeacon(
+        'api/panic/save_config',
+        new Blob([JSON.stringify({house_name: panicDraft.house_name || '', slots: panicDraft.slots, contacts: panicDraft.contacts})], {type: 'application/json'})
+      );
+    } catch (e) {}
+  }
+});
 
 function updatePanicPreviewBox() {
   const prev = document.getElementById('panicMsgPreview');
@@ -895,9 +986,8 @@ function updatePanicPreviewBox() {
 function editPanicHouseName(val) {
   if (!panicDraft) return;
   panicDraft.house_name = val;
-  panicDirty = true;
-  updatePanicDirtyBadge();
   updatePanicPreviewBox();
+  markPanicModified(450);
 }
 
 function restoreDealerHouseName() {
@@ -906,9 +996,8 @@ function restoreDealerHouseName() {
   panicDraft.house_name = defName;
   const inp = document.getElementById('panicHouseNameInput');
   if (inp) inp.value = defName;
-  panicDirty = true;
-  updatePanicDirtyBadge();
   updatePanicPreviewBox();
+  markPanicModified(0);
 }
 
 function defaultPanicMessage(roomName) {
@@ -964,8 +1053,8 @@ function editPanicSlotField(slotNum, field, val) {
       item[field] = val;
     }
     panicDirty = true;
-    updatePanicDirtyBadge();
     if (Number(slotNum) === 1) updatePanicPreviewBox();
+    markPanicModified(450);
   }
 }
 
@@ -974,8 +1063,10 @@ function editPanicContactField(slotNum, field, val) {
   const item = panicDraft.contacts.find(c => Number(c.slot) === Number(slotNum));
   if (item) {
     item[field] = val;
-    panicDirty = true;
-    updatePanicDirtyBadge();
+    markPanicModified(field === 'enabled' ? 0 : 450);
+    if (field === 'enabled' || field === 'phone') {
+      updatePanicInPlaceAfterSave(latestPanicData || {});
+    }
   }
 }
 
@@ -998,10 +1089,13 @@ function updatePanicLiveBadgesOnly() {
   }
 }
 
-async function savePanicSettings() {
-  if (!panicDraft || panicSaving) return;
+async function savePanicSettings(isAuto) {
+  if (!panicDraft) return;
+  if (panicSaving) return;
+  const targetRev = panicRevision;
   panicSaving = true;
-  renderMainPane(true);
+  panicSaveState = 'saving';
+  updatePanicDirtyBadge();
   try {
     const r = await fetch('api/panic/save_config', {
       method: 'POST',
@@ -1011,22 +1105,37 @@ async function savePanicSettings() {
     const res = await r.json();
     if (res.ok) {
       latestPanicData = res;
-      syncPanicDraftFromServer(res, true);
+      panicSavedRevision = Math.max(panicSavedRevision, targetRev);
+      panicDirty = (panicRevision > panicSavedRevision);
+      panicSaveState = 'saved';
+      panicLastSaveErr = '';
+      if (!panicDirty) {
+        latestPanicData.available_audio_devices = res.available_audio_devices || latestPanicData.available_audio_devices || [];
+      }
       updateSidePanicBadge();
-      showToast('Saved 10 panic entities, messages & emergency contacts');
+      updatePanicInPlaceAfterSave(res);
+      if (!isAuto) showToast('All panic settings saved');
     } else {
-      showToast('Save error: ' + (res.error || 'failed'));
+      panicSaveState = 'error';
+      panicLastSaveErr = res.error || 'failed';
+      showToast('Auto-save error: ' + panicLastSaveErr);
     }
   } catch (e) {
-    showToast('Error: ' + e.message);
+    panicSaveState = 'error';
+    panicLastSaveErr = e.message;
+    showToast('Auto-save error: ' + e.message);
   } finally {
     panicSaving = false;
-    renderMainPane(true);
+    updatePanicDirtyBadge();
+    if (panicRevision > panicSavedRevision) {
+      savePanicSettings(true);
+    }
   }
 }
 
 async function togglePanicSlot(slotNum, turnOn) {
   try {
+    await flushPanicAutoSave();
     const r = await fetch('api/panic/toggle', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -1125,13 +1234,15 @@ function renderPanicTab(data, pdata) {
         <td style="min-width:170px;">
           <input class="panic-input" type="text" maxlength="60" value="${esc(s.room_name || '')}"
                  placeholder="Room / Entity Label"
-                 oninput="editPanicSlotField(${s.slot}, 'room_name', this.value)" />
+                 oninput="editPanicSlotField(${s.slot}, 'room_name', this.value)"
+                 onblur="flushPanicAutoSave()" />
           <div style="font-size:11px;color:var(--muted);margin-top:4px;">Last fired: ${esc(lastTs)}</div>
         </td>
         <td style="min-width:320px;">
           <textarea id="panic-msg-${s.slot}" class="panic-textarea" maxlength="400"
                     placeholder="Emergency WhatsApp message sent to all 10 mobile numbers when triggered..."
-                    oninput="editPanicSlotField(${s.slot}, 'message', this.value)">${esc(s.message || '')}</textarea>
+                    oninput="editPanicSlotField(${s.slot}, 'message', this.value)"
+                    onblur="flushPanicAutoSave()">${esc(s.message || '')}</textarea>
           <div class="audio-wrap">
             <div style="font-size:11px;font-weight:700;color:var(--cyan);margin-bottom:4px;">🔊 Audible Notification Devices (Auto-Played When Triggered):</div>
             <div id="panic-audio-chips-${s.slot}" class="audio-selected-list">${renderSlotAudioChipsHtml(s)}</div>
@@ -1163,20 +1274,22 @@ function renderPanicTab(data, pdata) {
     const cleanLen = String(c.phone || '').replace(/[^0-9]/g, '').length;
     const isValid = cleanLen >= 10;
     const pill = !c.enabled
-      ? `<span class="badge warn">Disabled</span>`
-      : (isValid ? `<span class="badge ok">Ready</span>` : `<span class="badge" style="background:rgba(148,163,184,0.12);color:var(--muted);">Empty</span>`);
+      ? `<span id="panic-contact-pill-${c.slot}" class="badge warn">Disabled</span>`
+      : (isValid ? `<span id="panic-contact-pill-${c.slot}" class="badge ok">Ready</span>` : `<span id="panic-contact-pill-${c.slot}" class="badge" style="background:rgba(148,163,184,0.12);color:var(--muted);">Empty</span>`);
     return `
       <tr>
         <td><span class="tag">#${String(c.slot).padStart(2, '0')}</span></td>
         <td style="min-width:170px;">
           <input class="panic-input" type="text" maxlength="48" value="${esc(c.label || '')}"
                  placeholder="Contact Label (e.g. Owner / Security)"
-                 oninput="editPanicContactField(${c.slot}, 'label', this.value)" />
+                 oninput="editPanicContactField(${c.slot}, 'label', this.value)"
+                 onblur="flushPanicAutoSave()" />
         </td>
         <td style="min-width:210px;">
           <input class="panic-input mono" type="text" maxlength="24" value="${esc(c.phone || '')}"
                  placeholder="+919876543210 or 9876543210"
-                 oninput="editPanicContactField(${c.slot}, 'phone', this.value)" />
+                 oninput="editPanicContactField(${c.slot}, 'phone', this.value)"
+                 onblur="flushPanicAutoSave()" />
         </td>
         <td>${pill}</td>
         <td style="text-align:right;">
@@ -1204,32 +1317,28 @@ function renderPanicTab(data, pdata) {
         <h1>🚨 Panic Alert System <span class="tag">10 Entities &bull; 10 Numbers</span></h1>
         <p>When ANY of the 10 separate Home Assistant entities turns ON, its custom emergency message is sent via WhatsApp to ALL configured emergency numbers below.</p>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn" ${panicSaving ? 'disabled' : ''} onclick="savePanicSettings()">${panicSaving ? 'Saving...' : '💾 Save All Settings'}</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <span id="panicSavePill" class="badge ${panicSaveState==='error'?'err':(panicSaving||panicRevision>panicSavedRevision?'warn':'ok')}" style="padding:7px 11px;cursor:pointer;" onclick="savePanicSettings(false)">${panicSaving?'⏳ Auto-saving...':(panicSaveState==='error'?'⚠️ Save error — retry':'✓ Auto-saved')}</span>
         <button class="btn btn-ghost" onclick="resetAllPanicSlots()">Reset All OFF</button>
       </div>
     </div>
 
-    <div class="banner ${activeCount > 0 ? 'banner-danger' : 'banner-info'}">
-      <span>🔒 <b>Strict Privacy Isolation:</b> Panic WhatsApp alerts dispatch <b>ONLY</b> to the 10 emergency mobile numbers configured below — dealers, integrators, and manufacturer contacts are never notified.</span>
-    </div>
-
-    <div id="panicUnsavedBanner" class="banner banner-warn" style="display:${panicDirty ? 'flex' : 'none'};">
-      <span>✏️ You have unsaved changes to panic labels, messages, or phone numbers.</span>
-      <button class="btn" ${panicSaving ? 'disabled' : ''} onclick="savePanicSettings()">Save Now</button>
+    <div id="panicUnsavedBanner" class="banner banner-warn" style="display:${panicSaveState === 'error' ? 'flex' : 'none'};">
+      <span>⚠️ Auto-save could not reach the add-on (${esc(panicLastSaveErr || 'network')}).</span>
+      <button class="btn" onclick="savePanicSettings(false)">Retry Save</button>
     </div>
 
     <div class="stats-grid">
       <div class="stat-card"><div class="stat-label">Separate Panic Entities</div><div class="stat-val" style="color:var(--cyan);">10</div></div>
       <div class="stat-card"><div class="stat-label">Active Triggered</div><div class="stat-val" id="panicStatActive" style="color:${activeCount > 0 ? 'var(--red)' : 'var(--green)'};">${activeCount}</div></div>
-      <div class="stat-card"><div class="stat-label">Configured Numbers</div><div class="stat-val" style="color:var(--green);">${configuredContacts} / 10</div></div>
+      <div class="stat-card"><div class="stat-label">Configured Numbers</div><div class="stat-val" id="panicStatContacts" style="color:var(--green);">${configuredContacts} / 10</div></div>
       <div class="stat-card"><div class="stat-label">Recipient Policy</div><div class="stat-val" style="font-size:15px;padding-top:6px;color:var(--cyan);">Private Emergency Only</div></div>
     </div>
 
     <div class="section">
       <div class="section-title">
         <span>House Name (Included in WhatsApp Alerts)</span>
-        <span class="badge ${p.house_name_overridden ? 'warn' : 'ok'}" style="text-transform:none;">
+        <span id="panicHouseBadge" class="badge ${p.house_name_overridden ? 'warn' : 'ok'}" style="text-transform:none;">
           ${p.house_name_overridden ? 'Custom Name Set' : 'Synced from Dealer Dashboard'}
         </span>
       </div>
@@ -1237,7 +1346,8 @@ function renderPanicTab(data, pdata) {
         <input id="panicHouseNameInput" class="panic-input" style="flex:1;min-width:240px;" type="text" maxlength="80"
                value="${esc(panicDraft.house_name || '')}"
                placeholder="${esc(p.dealer_house_name ? ('Default: ' + p.dealer_house_name) : 'Enter House / Residence Name')}"
-               oninput="editPanicHouseName(this.value)" />
+               oninput="editPanicHouseName(this.value)"
+               onblur="flushPanicAutoSave()" />
         ${p.dealer_house_name ? `<button type="button" class="btn btn-ghost" onclick="restoreDealerHouseName()">↺ Use Dealer Default (${esc(p.dealer_house_name)})</button>` : ''}
       </div>
       <div style="font-size:12px;color:var(--muted);margin-top:8px;">
@@ -1295,8 +1405,8 @@ Please call or check on the home right away.</pre>
           <tbody>${contactsRows}</tbody>
         </table>
       </div>
-      <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:10px;">
-        <button class="btn" ${panicSaving ? 'disabled' : ''} onclick="savePanicSettings()">${panicSaving ? 'Saving...' : '💾 Save 10 Entities, Messages & Emergency Numbers'}</button>
+      <div style="margin-top:10px;font-size:11.5px;color:var(--muted);text-align:right;">
+        Changes to house name, room names, messages, audible devices &amp; emergency numbers auto-save automatically.
       </div>
     </div>
 
@@ -1430,7 +1540,7 @@ async function loadPanic(forceUiRender) {
     updateSidePanicBadge();
     if (activeTab === 'panic') {
       const ae = document.activeElement;
-      const editingPanic = panicDirty || openAudioPickerSlot !== null || (ae && (ae.classList.contains('panic-input') || ae.classList.contains('panic-textarea') || ae.classList.contains('search-input')));
+      const editingPanic = panicSaving || panicDirty || (panicRevision > panicSavedRevision) || openAudioPickerSlot !== null || (ae && (ae.classList.contains('panic-input') || ae.classList.contains('panic-textarea') || ae.classList.contains('search-input')));
       if (forceUiRender && !editingPanic) {
         renderMainPane(true);
       } else if (editingPanic) {

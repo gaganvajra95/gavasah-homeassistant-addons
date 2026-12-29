@@ -18,6 +18,10 @@ import urllib.request
 
 PANIC_CONFIG_FILE = os.environ.get("PANIC_CONFIG_FILE", "/data/panic_alert_config.json")
 PANIC_STATE_FILE = os.environ.get("PANIC_STATE_FILE", "/data/panic_alert_state.json")
+PANIC_BACKUP_CONFIG_FILE = os.environ.get(
+    "PANIC_BACKUP_CONFIG_FILE",
+    "/config/.gavasah_panic_config_backup.json" if (os.path.isdir("/config") and PANIC_CONFIG_FILE == "/data/panic_alert_config.json") else "",
+)
 SUPERVISOR_URL = os.environ.get("SUPERVISOR_URL", "http://supervisor")
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 
@@ -60,7 +64,7 @@ def _save_json_atomic(path, obj):
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=2)
     os.replace(tmp, path)
@@ -122,7 +126,29 @@ def _default_config():
 
 def load_panic_config():
     with _LOCK:
-        raw = _load_json(PANIC_CONFIG_FILE, _default_config())
+        raw = None
+        restored_from_backup = False
+        if os.path.exists(PANIC_CONFIG_FILE):
+            try:
+                with open(PANIC_CONFIG_FILE, "r", encoding="utf-8") as f:
+                    parsed = json.load(f)
+                    if isinstance(parsed, dict) and parsed.get("slots"):
+                        raw = parsed
+            except Exception:
+                raw = None
+
+        if raw is None and PANIC_BACKUP_CONFIG_FILE and os.path.exists(PANIC_BACKUP_CONFIG_FILE):
+            try:
+                with open(PANIC_BACKUP_CONFIG_FILE, "r", encoding="utf-8") as bf:
+                    bparsed = json.load(bf)
+                    if isinstance(bparsed, dict) and bparsed.get("slots"):
+                        raw = bparsed
+                        restored_from_backup = True
+            except Exception:
+                raw = None
+
+        if raw is None:
+            raw = _default_config()
         base = _default_config()
 
         raw_slots = {int(s.get("slot")): s for s in (raw.get("slots") or []) if isinstance(s, dict) and s.get("slot")}
@@ -173,9 +199,9 @@ def load_panic_config():
             "slots": merged_slots,
             "contacts": merged_contacts,
         }
-        if not os.path.exists(PANIC_CONFIG_FILE):
+        if not os.path.exists(PANIC_CONFIG_FILE) or restored_from_backup:
             try:
-                _save_json_atomic(PANIC_CONFIG_FILE, cfg)
+                save_panic_config(cfg)
             except Exception:
                 pass
         return cfg
@@ -184,6 +210,11 @@ def load_panic_config():
 def save_panic_config(cfg):
     with _LOCK:
         _save_json_atomic(PANIC_CONFIG_FILE, cfg)
+        if PANIC_BACKUP_CONFIG_FILE:
+            try:
+                _save_json_atomic(PANIC_BACKUP_CONFIG_FILE, cfg)
+            except Exception:
+                pass
 
 
 def load_panic_state():
@@ -324,7 +355,16 @@ def _ensure_ha_panic_entities_unlocked(log_fn=None):
             log_fn(f"[Panic Alert] WebSocket input_boolean sync note: {e}")
 
     if changed:
-        save_panic_config(cfg)
+        # Apply ONLY ha_id / entity_id sync atomically so concurrent user edits cannot be overwritten
+        ha_map = {int(s["slot"]): (s["ha_id"], s["entity_id"]) for s in cfg["slots"]}
+        with _LOCK:
+            fresh_cfg = load_panic_config()
+            for fs in fresh_cfg["slots"]:
+                hid_pair = ha_map.get(int(fs["slot"]))
+                if hid_pair:
+                    fs["ha_id"], fs["entity_id"] = hid_pair
+            save_panic_config(fresh_cfg)
+            cfg = fresh_cfg
 
     # REST state fallback for test/core-without-helper setups so entity always shows cleanly
     if not ws_ok:
@@ -888,61 +928,62 @@ def get_panic_status(opts=None, default_house_name=""):
 
 
 def save_panic_settings(payload, opts=None, default_house_name="", log_fn=None):
-    cfg = load_panic_config()
+    with _LOCK:
+        cfg = load_panic_config()
 
-    if "house_name" in payload:
-        in_house = str(payload.get("house_name") or "").strip()[:80]
-        dealer_def = str(default_house_name or "").strip()
-        if not in_house or (dealer_def and in_house == dealer_def):
-            cfg["house_name"] = ""
-        else:
-            cfg["house_name"] = in_house
+        if "house_name" in payload:
+            in_house = str(payload.get("house_name") or "").strip()[:80]
+            dealer_def = str(default_house_name or "").strip()
+            if not in_house or (dealer_def and in_house == dealer_def):
+                cfg["house_name"] = ""
+            else:
+                cfg["house_name"] = in_house
 
-    in_slots = payload.get("slots")
-    if isinstance(in_slots, list):
-        by_num = {int(s.get("slot")): s for s in in_slots if isinstance(s, dict) and s.get("slot")}
-        for s in cfg["slots"]:
-            upd = by_num.get(s["slot"])
-            if upd:
-                old_rname = s["room_name"]
-                rname = str(upd.get("room_name") or "").strip()[:60]
-                room_changed = bool(rname and rname != old_rname)
-                if rname:
-                    s["room_name"] = rname
-                if "message" in upd:
-                    msg = str(upd.get("message") or "").strip()[:400]
-                    if not msg or (room_changed and msg == _default_message(old_rname)):
+        in_slots = payload.get("slots")
+        if isinstance(in_slots, list):
+            by_num = {int(s.get("slot")): s for s in in_slots if isinstance(s, dict) and s.get("slot")}
+            for s in cfg["slots"]:
+                upd = by_num.get(s["slot"])
+                if upd:
+                    old_rname = s["room_name"]
+                    rname = str(upd.get("room_name") or "").strip()[:60]
+                    room_changed = bool(rname and rname != old_rname)
+                    if rname:
+                        s["room_name"] = rname
+                    if "message" in upd:
+                        msg = str(upd.get("message") or "").strip()[:400]
+                        if not msg or (room_changed and msg == _default_message(old_rname)):
+                            s["message"] = _default_message(s["room_name"])
+                        else:
+                            s["message"] = msg
+                    elif room_changed and (not s.get("message") or s.get("message") == _default_message(old_rname)):
                         s["message"] = _default_message(s["room_name"])
-                    else:
-                        s["message"] = msg
-                elif room_changed and (not s.get("message") or s.get("message") == _default_message(old_rname)):
-                    s["message"] = _default_message(s["room_name"])
-                if "audio_devices" in upd and isinstance(upd["audio_devices"], list):
-                    clean_audio = []
-                    seen_a = set()
-                    for ae in upd["audio_devices"]:
-                        aes = str(ae or "").strip()[:120]
-                        if aes and aes not in seen_a:
-                            seen_a.add(aes)
-                            clean_audio.append(aes)
-                    s["audio_devices"] = clean_audio
-                if "enabled" in upd:
-                    s["enabled"] = bool(upd["enabled"])
+                    if "audio_devices" in upd and isinstance(upd["audio_devices"], list):
+                        clean_audio = []
+                        seen_a = set()
+                        for ae in upd["audio_devices"]:
+                            aes = str(ae or "").strip()[:120]
+                            if aes and aes not in seen_a:
+                                seen_a.add(aes)
+                                clean_audio.append(aes)
+                        s["audio_devices"] = clean_audio
+                    if "enabled" in upd:
+                        s["enabled"] = bool(upd["enabled"])
 
-    in_contacts = payload.get("contacts")
-    if isinstance(in_contacts, list):
-        by_c = {int(c.get("slot")): c for c in in_contacts if isinstance(c, dict) and c.get("slot")}
-        for c in cfg["contacts"]:
-            upd = by_c.get(c["slot"])
-            if upd:
-                if "label" in upd:
-                    c["label"] = str(upd.get("label") or "").strip()[:48] or f"Emergency Contact {c['slot']}"
-                if "phone" in upd:
-                    c["phone"] = str(upd.get("phone") or "").strip()[:24]
-                if "enabled" in upd:
-                    c["enabled"] = bool(upd["enabled"])
+        in_contacts = payload.get("contacts")
+        if isinstance(in_contacts, list):
+            by_c = {int(c.get("slot")): c for c in in_contacts if isinstance(c, dict) and c.get("slot")}
+            for c in cfg["contacts"]:
+                upd = by_c.get(c["slot"])
+                if upd:
+                    if "label" in upd:
+                        c["label"] = str(upd.get("label") or "").strip()[:48] or f"Emergency Contact {c['slot']}"
+                    if "phone" in upd:
+                        c["phone"] = str(upd.get("phone") or "").strip()[:24]
+                    if "enabled" in upd:
+                        c["enabled"] = bool(upd["enabled"])
 
-    save_panic_config(cfg)
+        save_panic_config(cfg)
     try:
         ensure_ha_panic_entities(log_fn=log_fn)
     except Exception:

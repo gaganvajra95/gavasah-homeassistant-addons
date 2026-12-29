@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.18] - 2026-12-30
+### Added
+- **Automatic Saving (Zero Save Button Clicks Required)**: Every edit to House Name, Room Names, Emergency Messages, Audible Devices, and Emergency Mobile Numbers in the `Panic Alert System` tab auto-saves cleanly (immediately on toggle/checkbox clicks, `450ms` debounced while typing, plus on blur/toggle/tab close) without dropping input focus or closing open device lists.
+- **Persistent Config Mirror Across Updates (`/config/.gavasah_panic_config_backup.json`)**: Mirrors panic configuration atomically inside `/config` alongside `/data/panic_alert_config.json` and serializes HA entity ID updates under `_LOCK` so existing settings, phone numbers, custom messages, and device selections are never lost or overwritten during add-on updates or reinstalls.
+
 ## [1.5.17] - 2026-12-30
 ### Added
 - **Per-Room Audible Notification Devices (`panic_alert_manager.py` & `ingress_ui.py`)**: Automatically discovers all Home Assistant audible alert devices (`media_player.*` speakers/TVs, Alexa speakers via `notify.alexa_media`, `siren.*`, chime/bell/buzzer switches/buttons, and alert scripts/notify targets). Each room now lists all available devices via an interactive multi-select picker, keeps every selected device visibly pinned as a removable badge on that room row, and automatically triggers TTS/Alexa announcements, sirens, and chimes in parallel when triggered (silencing selected `siren.*` entities on Reset OFF).
