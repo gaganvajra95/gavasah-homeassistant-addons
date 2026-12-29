@@ -1077,7 +1077,7 @@ function updatePanicLiveBadgesOnly() {
     if (chk) chk.checked = (s.state === 'on');
     const lbl = document.getElementById('panic-state-lbl-' + s.slot);
     if (lbl) {
-      lbl.textContent = s.state === 'on' ? '🚨 TRIGGERED' : 'OFF (Armed)';
+      lbl.textContent = s.state === 'on' ? '🚨 TRIGGERED' : 'OFF';
       lbl.style.color = s.state === 'on' ? 'var(--red)' : 'var(--muted)';
     }
   });
@@ -1259,7 +1259,7 @@ function renderPanicTab(data, pdata) {
         <td style="text-align:right;white-space:nowrap;">
           <div style="display:inline-flex;align-items:center;gap:10px;">
             <span id="panic-state-lbl-${s.slot}" style="font-size:12px;font-weight:700;color:${isOn ? 'var(--red)' : 'var(--muted)'};">
-              ${isOn ? '🚨 TRIGGERED' : 'OFF (Armed)'}
+              ${isOn ? '🚨 TRIGGERED' : 'OFF'}
             </span>
             <label class="switch danger-switch" title="Trigger or Reset HA Entity ${esc(s.entity_id)}">
               <input id="panic-toggle-${s.slot}" type="checkbox" ${isOn ? 'checked' : ''} onchange="togglePanicSlot(${s.slot}, this.checked)">

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.21] - 2026-12-30
+### Changed
+- Simplified panic switch idle status label in the `Panic Alert System` UI from `OFF (Armed)` to `OFF`.
+
 ## [1.5.20] - 2026-12-30
 ### Changed
 - Reduced audible panic notification repeat loop interval (`AUDIO_LOOP_INTERVAL_SEC`) from `60s` to `30s` between loop starts until the trigger switches OFF.
