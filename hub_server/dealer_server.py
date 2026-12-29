@@ -6116,11 +6116,14 @@ HTML_PAGE = """<!DOCTYPE html>
 
                     <!-- Proposals Review Section -->
                     <div style="background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 16px; padding: 22px; margin-bottom: 24px;">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px;">
                             <div style="font-size: 15px; font-weight: 700; color: #fbbf24; display: flex; align-items: center; gap: 8px;">
                                 <span>📋 Pending Autonomous Proposals (Human Approval Gate)</span>
                             </div>
-                            <span class="badge-role" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3);">Mandatory Confirmation</span>
+                            <div style="display: flex; align-items: center; gap: 10px;">
+                                <button type="button" id="copilot-reject-all-btn" class="btn-sm" onclick="handleRejectAllProposals()" style="display: none; padding: 6px 12px; font-size: 12px; font-weight: 700; background: rgba(239, 68, 68, 0.16); border: 1px solid #ef4444; color: #f87171; border-radius: 8px; cursor: pointer;">✗ Reject All Pending</button>
+                                <span class="badge-role" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3);">Mandatory Confirmation</span>
+                            </div>
                         </div>
                         <div id="copilot-proposals-container">
                             <div style="text-align: center; padding: 24px; color: #94a3b8; font-size: 13px;">
@@ -8224,6 +8227,8 @@ HTML_PAGE = """<!DOCTYPE html>
                 const proposals = data.proposals || [];
                 const pCountEl = document.getElementById('copilot-proposals-count');
                 if (pCountEl) pCountEl.innerText = proposals.length;
+                const rejAllBtn = document.getElementById('copilot-reject-all-btn');
+                if (rejAllBtn) rejAllBtn.style.display = proposals.length > 0 ? 'inline-flex' : 'none';
 
                 if (proposals.length === 0) {
                     container.innerHTML = `<div style="text-align: center; padding: 24px; color: #94a3b8; font-size: 13px;">
@@ -8282,6 +8287,23 @@ HTML_PAGE = """<!DOCTYPE html>
             } catch (e) {
                 showToast("Error: " + e.message, "error");
                 appendCopilotChatMessage('ai', `⚠️ Connection error: ${e.message}`);
+            }
+        }
+
+        async function handleRejectAllProposals() {
+            if (!confirm("Reject and archive ALL pending proposals?")) return;
+            try {
+                const res = await apiFetch('/api/copilot/proposals/reject_all', { method: 'POST', body: JSON.stringify({}) });
+                const data = await res.json();
+                if (data.success) {
+                    showToast(`Rejected ${data.rejected_count || 0} pending proposal(s)`, "success");
+                    loadCopilotProposals();
+                    loadCopilotLogs();
+                } else {
+                    showToast(data.error || "Failed to reject pending proposals", "error");
+                }
+            } catch (e) {
+                showToast("Error: " + e.message, "error");
             }
         }
 
@@ -19362,6 +19384,30 @@ PersistentKeepalive = 25
                 self.send_json(200, {'success': True, 'reply': ai_reply, 'thought': thought_content, 'proposal_id': created_proposal})
             except Exception as e:
                 self.send_json(500, {'error': str(e)})
+            return
+
+        elif parsed.path == '/api/copilot/proposals/reject_all':
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {'error': 'Authentication required'})
+                return
+            if user.get('role') != 'manufacturer':
+                self.send_json(403, {'error': 'Manufacturer permission required'})
+                return
+            now = int(time.time())
+            actor_name = user.get('name') or user.get('username') or 'admin'
+            with DB_LOCK:
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute(
+                    "UPDATE copilot_proposals SET status = 'rejected', resolved_at = ?, resolved_by = ?, result_log = ? WHERE status = 'pending'",
+                    (now, actor_name, f"Bulk rejected by {actor_name}")
+                )
+                cnt = cur.rowcount
+                conn.commit()
+                conn.close()
+            log_ai_activity('proposal', 'admin_action', f"Bulk rejected {cnt} pending proposal(s)", client_id='ecosystem', subsystem='proposal', actor=actor_name, action='reject_all_proposals', status='rejected', details={'rejected_count': cnt}, timestamp=now)
+            self.send_json(200, {'success': True, 'rejected_count': cnt})
             return
 
         elif parsed.path in ['/api/copilot/proposals/approve', '/api/copilot/proposals/reject']:
