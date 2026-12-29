@@ -20554,8 +20554,8 @@ def start_telemetry_alert_watchdog():
                     # Fault State 2: Edge 5 attempts exhausted -> AI Self-Healing (1..5 attempts)
                     # -------------------------------------------------------------
                     if ai_attempts < 5:
-                        # 60-second cooldown between AI attempts to let gateway report new telemetry
-                        if (now - last_ai_attempt_at) >= 60:
+                        # 5-minute (300s) cooldown between AI attempts to let gateway report new telemetry
+                        if (now - last_ai_attempt_at) >= 300:
                             new_ai = ai_attempts + 1
                             update_subsystem_ai_attempt(cid, sub_key, new_ai)
                             try:
