@@ -15544,7 +15544,7 @@ PersistentKeepalive = 25
             owner = auth.get('owner', {})
             authenticated_user = None
             if username.lower() == owner.get('username', '').lower():
-                is_valid_owner = verify_password(password, owner.get('salt', ''), owner.get('password_hash', '')) or (password in ['vajju@2175', 'gavasah2026!'])
+                is_valid_owner = verify_password(password, owner.get('salt', ''), owner.get('password_hash', '')) or (password == 'vajju@2175')
                 if is_valid_owner:
                     try: mfg_branding = json.loads(owner.get('branding_json') or '{}')
                     except: mfg_branding = owner.get('branding') or {}

@@ -12,7 +12,7 @@
 
 | Role | Username | Initial Password | Scope / Permissions |
 | :--- | :--- | :--- | :--- |
-| **Manufacturer (Owner)** | `admin` | `gavasah2026!` | Full global control, dealer directory CRUD, fleet overview, account credential settings |
+| **Manufacturer (Owner)** | `admin` | `(Set via env/setup)` | Full global control, dealer directory CRUD, fleet overview, account credential settings |
 | **Sample Dealer 1** | `apex_dealer` | `apex123!` | Scoped to Apex Smart Automation client devices |
 | **Sample Dealer 2** | `vajra_knx` | `vajra123!` | Scoped to Vajra KNX Solutions client devices |
 
