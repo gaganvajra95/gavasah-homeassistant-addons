@@ -1,4 +1,4 @@
-import os, sys, json, time, datetime, subprocess, base64, re, secrets, threading, hashlib, sqlite3, socket, select, struct, ssl
+import os, sys, json, time, datetime, subprocess, base64, re, secrets, threading, hashlib, sqlite3, socket, select, struct, ssl, csv, io
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import urllib.request, urllib.parse, urllib.error
 from urllib.parse import urlparse, parse_qs
@@ -37,6 +37,9 @@ AUTH_FILE = os.environ.get('AUTH_FILE', os.path.join(BASE_DIR, 'auth_state.json'
 LOGS_DIR = os.environ.get('LOGS_DIR', os.path.join(BASE_DIR, 'logs'))
 DOWNLOADS_DIR = os.environ.get('DOWNLOADS_DIR', os.path.join(BASE_DIR, 'downloads'))
 DB_FILE = os.environ.get('DB_FILE', os.path.join(BASE_DIR, 'fleet.db'))
+AI_AUDIT_LOG_FILE = os.path.join(LOGS_DIR, 'ai_activity.jsonl')
+_AI_AUDIT_FILE_LOCK = threading.Lock()
+_GATEWAY_SH_LOG_CACHE = {}
 
 DESKTOP_RELEASE_CATALOG = {
     'windows': {
@@ -1594,7 +1597,24 @@ def init_sqlite_database():
             id TEXT PRIMARY KEY,
             sender TEXT,
             message TEXT,
+            thought TEXT DEFAULT '',
             timestamp INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_audit_logs (
+            id TEXT PRIMARY KEY,
+            timestamp INTEGER NOT NULL,
+            timestamp_iso TEXT NOT NULL,
+            source_channel TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            client_id TEXT DEFAULT '',
+            subsystem TEXT DEFAULT '',
+            actor TEXT DEFAULT '',
+            action TEXT DEFAULT '',
+            status TEXT DEFAULT 'info',
+            summary TEXT NOT NULL,
+            thought TEXT DEFAULT '',
+            details_json TEXT DEFAULT '{}'
         );
 
         CREATE TABLE IF NOT EXISTS gateway_devices (
@@ -1624,7 +1644,15 @@ def init_sqlite_database():
         CREATE INDEX IF NOT EXISTS idx_ets_port_pool_status ON ets_port_pool(status, released_at);
         CREATE INDEX IF NOT EXISTS idx_copilot_proposals_status ON copilot_proposals(status, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_copilot_events_time ON copilot_events(client_id, timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_ai_audit_time ON ai_audit_logs(timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_ai_audit_client ON ai_audit_logs(client_id, timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_ai_audit_channel ON ai_audit_logs(source_channel, timestamp DESC);
         """)
+
+        cur_chat_cols = {r['name'] for r in conn.execute("PRAGMA table_info(copilot_chat_history)").fetchall()}
+        if 'thought' not in cur_chat_cols:
+            conn.execute("ALTER TABLE copilot_chat_history ADD COLUMN thought TEXT DEFAULT ''")
+            conn.commit()
 
         # Ensure WireGuard columns exist for upgrade
         cur = conn.cursor()
@@ -1821,6 +1849,36 @@ def init_sqlite_database():
                 sync_wireguard_peer(srow['wg_pubkey'], srow['wg_ip'], virtual_subnet=virtual_subnet_for_slot(v_slot))
         conn.commit()
 
+        # One-time backfill of existing AI chat, event, and proposal records into ai_audit_logs
+        try:
+            if not cur.execute("SELECT 1 FROM system_settings WHERE key = 'ai_audit_backfilled_v1'").fetchone():
+                for ch in cur.execute("SELECT id, sender, message, thought, timestamp FROM copilot_chat_history").fetchall():
+                    ts_i = int(ch['timestamp'] or int(time.time()))
+                    iso_s = datetime.datetime.fromtimestamp(ts_i, datetime.timezone(datetime.timedelta(hours=5, minutes=30))).isoformat()
+                    is_ai_s = (ch['sender'] == 'ai')
+                    src = 'whatsapp' if (ch['message'] or '').startswith('[WhatsApp]') else 'web_chat'
+                    conn.execute(
+                        "INSERT OR IGNORE INTO ai_audit_logs (id, timestamp, timestamp_iso, source_channel, direction, client_id, subsystem, actor, action, status, summary, thought, details_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (f"bf_{ch['id']}", ts_i, iso_s, src, 'ai_to_user' if is_ai_s else 'user_to_ai', 'ecosystem', 'chat', 'gavasah_ai_copilot' if is_ai_s else 'manufacturer', 'chat_reply' if is_ai_s else 'chat_prompt', 'ok', (ch['message'] or '')[:220], ch['thought'] or '', json.dumps({'message': ch['message'] or ''}))
+                    )
+                for ev in cur.execute("SELECT id, client_id, subsystem, event_type, attempt_count, details_json, timestamp FROM copilot_events").fetchall():
+                    ts_i = int(ev['timestamp'] or int(time.time()))
+                    iso_s = datetime.datetime.fromtimestamp(ts_i, datetime.timezone(datetime.timedelta(hours=5, minutes=30))).isoformat()
+                    conn.execute(
+                        "INSERT OR IGNORE INTO ai_audit_logs (id, timestamp, timestamp_iso, source_channel, direction, client_id, subsystem, actor, action, status, summary, thought, details_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (f"bf_{ev['id']}", ts_i, iso_s, 'gateway_exec' if ev['subsystem'] == 'autonomous_engine' else 'mqtt_event', 'ai_to_gateway' if ev['subsystem'] == 'autonomous_engine' else 'gateway_to_ai', ev['client_id'] or '', ev['subsystem'] or '', 'ai_copilot', ev['event_type'] or 'event', 'info', f"{ev['event_type'] or 'event'} ({ev['subsystem'] or 'system'})", '', ev['details_json'] or '{}')
+                    )
+                for pr in cur.execute("SELECT id, client_id, subsystem, action_type, summary, payload_json, status, created_at, resolved_by, result_log FROM copilot_proposals").fetchall():
+                    ts_i = int(pr['created_at'] or int(time.time()))
+                    iso_s = datetime.datetime.fromtimestamp(ts_i, datetime.timezone(datetime.timedelta(hours=5, minutes=30))).isoformat()
+                    conn.execute(
+                        "INSERT OR IGNORE INTO ai_audit_logs (id, timestamp, timestamp_iso, source_channel, direction, client_id, subsystem, actor, action, status, summary, thought, details_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (f"bf_prop_{pr['id']}", ts_i, iso_s, 'proposal', 'ai_internal', pr['client_id'] or '', pr['subsystem'] or 'system', pr['resolved_by'] or 'ai_copilot', pr['action_type'] or 'proposal', pr['status'] or 'pending', pr['summary'] or f"Proposal #{pr['id']}", '', json.dumps({'payload': pr['payload_json'], 'result_log': pr['result_log']}))
+                    )
+                conn.execute("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('ai_audit_backfilled_v1', '1', ?)", (int(time.time()),))
+                conn.commit()
+        except Exception as bf_e:
+            print(f"[!] ai_audit_logs backfill notice: {bf_e}")
 
         # Migration logic if database is newly initialized
         cur = conn.cursor()
@@ -6015,7 +6073,7 @@ HTML_PAGE = """<!DOCTYPE html>
                                 <span id="copilot-autonomy-label" style="font-size: 12px; font-weight: 800; color: #d8b4fe; letter-spacing: 0.5px;">FULL AUTONOMY: ACTIVE (Fleet & Proxmox)</span>
                                 <button type="button" id="copilot-autonomy-btn" class="btn-sm" onclick="toggleCopilotAutonomy()" style="padding: 2px 8px; font-size: 11px; background: #a855f7; color: white; border: none; border-radius: 10px; cursor: pointer; font-weight: 700; margin-left: 4px;">Enabled</button>
                             </div>
-                            <button class="btn-action" type="button" onclick="loadCopilotStatus(); loadCopilotProposals(); loadCopilotAutonomy();">🔄 Refresh Copilot</button>
+                            <button class="btn-action" type="button" onclick="loadCopilotStatus(); loadCopilotProposals(); loadCopilotAutonomy(); loadCopilotLogs();">🔄 Refresh Copilot</button>
                         </div>
                     </div>
 
@@ -6134,6 +6192,77 @@ HTML_PAGE = """<!DOCTYPE html>
                                     ⚡ Send
                                 </button>
                             </form>
+                        </div>
+
+                        <!-- AUDIT LOG: Complete AI & Client Gateway Interaction Log -->
+                        <div style="background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 16px; padding: 22px; width: 100%; box-sizing: border-box;">
+                            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
+                                <div>
+                                    <div style="font-size: 15px; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 8px;">
+                                        <span>📜 Complete AI Activity &amp; Gateway Interaction Log</span>
+                                        <span id="copilot-audit-count" style="font-size: 11px; color: #38bdf8; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); padding: 2px 8px; border-radius: 10px;">0 entries</span>
+                                    </div>
+                                    <div style="font-size: 12px; color: #94a3b8; margin-top: 3px;">
+                                        Full audit trail of Web/WhatsApp conversations, client gateway events &amp; self-healing telemetry, AI commands, Proxmox actions, and escalations.
+                                    </div>
+                                </div>
+                                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                    <button type="button" class="btn-sm" onclick="loadCopilotLogs()" style="padding: 7px 12px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.4); color: #38bdf8; border-radius: 8px; font-weight: 600; cursor: pointer;">🔄 Refresh</button>
+                                    <button type="button" class="btn-sm" onclick="downloadCopilotLogs('jsonl')" style="padding: 7px 12px; background: rgba(168, 85, 247, 0.15); border: 1px solid rgba(168, 85, 247, 0.45); color: #d8b4fe; border-radius: 8px; font-weight: 600; cursor: pointer;">⬇ Download JSONL</button>
+                                    <button type="button" class="btn-sm" onclick="downloadCopilotLogs('csv')" style="padding: 7px 12px; background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.45); color: #34d399; border-radius: 8px; font-weight: 600; cursor: pointer;">⬇ Download CSV</button>
+                                    <button type="button" class="btn-sm" onclick="downloadCopilotLogs('txt')" style="padding: 7px 12px; background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.45); color: #fbbf24; border-radius: 8px; font-weight: 600; cursor: pointer;">⬇ Download TXT</button>
+                                </div>
+                            </div>
+
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px;">
+                                <input type="text" id="audit-filter-q" class="form-input" placeholder="Search logs, commands, errors..." oninput="if(window._auditSearchT) clearTimeout(window._auditSearchT); window._auditSearchT=setTimeout(loadCopilotLogs, 280);" style="font-size: 12px; padding: 8px 10px;">
+                                <select id="audit-filter-client" class="form-input" onchange="loadCopilotLogs()" style="font-size: 12px; padding: 8px 10px;">
+                                    <option value="">All Gateways / Targets</option>
+                                </select>
+                                <select id="audit-filter-channel" class="form-input" onchange="loadCopilotLogs()" style="font-size: 12px; padding: 8px 10px;">
+                                    <option value="">All Channels</option>
+                                    <option value="web_chat">Web Chat</option>
+                                    <option value="whatsapp">WhatsApp</option>
+                                    <option value="mqtt_event">MQTT Gateway Event</option>
+                                    <option value="heartbeat_sh">Self-Healing (Edge)</option>
+                                    <option value="self_healing_cloud">Self-Healing (Cloud)</option>
+                                    <option value="gateway_exec">AI → Gateway Exec</option>
+                                    <option value="proxmox_exec">AI → Proxmox Exec</option>
+                                    <option value="proposal">Proposals</option>
+                                    <option value="autonomous_hub">Autonomous Hub</option>
+                                    <option value="escalation">WhatsApp Escalation</option>
+                                    <option value="diagnostics">Diagnostics</option>
+                                    <option value="autonomy">Autonomy Toggle</option>
+                                </select>
+                                <select id="audit-filter-direction" class="form-input" onchange="loadCopilotLogs()" style="font-size: 12px; padding: 8px 10px;">
+                                    <option value="">All Directions</option>
+                                    <option value="user_to_ai">User → AI</option>
+                                    <option value="ai_to_user">AI → User</option>
+                                    <option value="gateway_to_ai">Gateway → AI</option>
+                                    <option value="ai_to_gateway">AI → Gateway</option>
+                                    <option value="ai_to_proxmox">AI → Proxmox</option>
+                                    <option value="ai_internal">AI Internal</option>
+                                    <option value="admin_action">Admin Action</option>
+                                </select>
+                                <select id="audit-filter-hours" class="form-input" onchange="loadCopilotLogs()" style="font-size: 12px; padding: 8px 10px;">
+                                    <option value="0">All Time</option>
+                                    <option value="1">Last 1 Hour</option>
+                                    <option value="24" selected>Last 24 Hours</option>
+                                    <option value="168">Last 7 Days</option>
+                                    <option value="720">Last 30 Days</option>
+                                </select>
+                                <select id="audit-filter-limit" class="form-input" onchange="loadCopilotLogs()" style="font-size: 12px; padding: 8px 10px;">
+                                    <option value="100">Show 100</option>
+                                    <option value="250" selected>Show 250</option>
+                                    <option value="500">Show 500</option>
+                                    <option value="1000">Show 1000</option>
+                                    <option value="2000">Show 2000</option>
+                                </select>
+                            </div>
+
+                            <div id="copilot-audit-log-list" style="max-height: 460px; overflow-y: auto; background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 10px; font-family: 'JetBrains Mono', monospace; font-size: 12px;">
+                                <div style="text-align: center; padding: 20px; color: #94a3b8;">Loading AI audit log...</div>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -7913,6 +8042,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 loadCopilotProposals();
                 loadCopilotHistory();
                 loadCopilotAutonomy();
+                loadCopilotLogs();
             } else if (tabId === 'initiate-knx-gateway' || tabId === 'initiate-gateway') {
                 fetchInitiatedGateways();
                 checkLanBridgeHealth();
@@ -8144,6 +8274,7 @@ HTML_PAGE = """<!DOCTYPE html>
                     showToast(`Proposal #${propId} ${action}d successfully`, "success");
                     loadCopilotProposals();
                     await loadCopilotHistory();
+                    loadCopilotLogs();
                 } else {
                     showToast(data.error || "Failed to process proposal", "error");
                     appendCopilotChatMessage('ai', `⚠️ Error processing proposal #${propId}: ${data.error || 'Execution failed'}`);
@@ -8231,6 +8362,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 if (data.reply) {
                     appendCopilotChatMessage('ai', data.reply, data.thought || '');
                     if (data.proposal_created) loadCopilotProposals();
+                    loadCopilotLogs();
                 } else if (data.error) {
                     appendCopilotChatMessage('ai', "⚠️ Error: " + data.error);
                 }
@@ -8273,6 +8405,118 @@ HTML_PAGE = """<!DOCTYPE html>
             div.innerHTML = `${thoughtHtml}<strong style="color: ${labelColor};">${label}:</strong> <span style="color: ${textColor};">${escapeHtml(msg).split(String.fromCharCode(10)).join('<br>')}</span>`;
             log.appendChild(div);
             log.scrollTop = log.scrollHeight;
+        }
+
+        function _buildAuditLogQuery(extra = {}) {
+            const p = new URLSearchParams();
+            const q = document.getElementById('audit-filter-q')?.value.trim() || '';
+            const client_id = document.getElementById('audit-filter-client')?.value || '';
+            const channel = document.getElementById('audit-filter-channel')?.value || '';
+            const direction = document.getElementById('audit-filter-direction')?.value || '';
+            const since_hours = document.getElementById('audit-filter-hours')?.value || '0';
+            const limit = document.getElementById('audit-filter-limit')?.value || '250';
+            if (q) p.set('q', q);
+            if (client_id) p.set('client_id', client_id);
+            if (channel) p.set('channel', channel);
+            if (direction) p.set('direction', direction);
+            if (since_hours && since_hours !== '0') p.set('since_hours', since_hours);
+            if (limit) p.set('limit', limit);
+            for (const [k, v] of Object.entries(extra)) {
+                if (v !== undefined && v !== null && v !== '') p.set(k, v);
+            }
+            p.set('t', String(Date.now()));
+            return p.toString();
+        }
+
+        function toggleAuditRow(idx) {
+            const el = document.getElementById(`audit-detail-${idx}`);
+            if (el) el.style.display = (el.style.display === 'none' || !el.style.display) ? 'block' : 'none';
+        }
+
+        async function loadCopilotLogs() {
+            const listEl = document.getElementById('copilot-audit-log-list');
+            const cntEl = document.getElementById('copilot-audit-count');
+            const clientSel = document.getElementById('audit-filter-client');
+            if (!listEl) return;
+            try {
+                const res = await apiFetch('/api/copilot/logs?' + _buildAuditLogQuery());
+                if (!res.ok) return;
+                const data = await res.json();
+                const logs = data.logs || [];
+                if (cntEl) cntEl.innerText = `${logs.length} of ${data.total_matching || logs.length} entries`;
+
+                if (clientSel && Array.isArray(data.clients)) {
+                    const prev = clientSel.value;
+                    clientSel.innerHTML = '<option value="">All Gateways / Targets</option>' +
+                        data.clients.filter(Boolean).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+                    if (data.clients.includes(prev)) clientSel.value = prev;
+                }
+
+                if (logs.length === 0) {
+                    listEl.innerHTML = '<div style="text-align: center; padding: 24px; color: #94a3b8;">No AI audit log entries match the current filters.</div>';
+                    return;
+                }
+
+                const dirColors = {
+                    'user_to_ai': '#38bdf8',
+                    'ai_to_user': '#c084fc',
+                    'gateway_to_ai': '#f59e0b',
+                    'ai_to_gateway': '#10b981',
+                    'ai_to_proxmox': '#22d3ee',
+                    'ai_internal': '#a78bfa',
+                    'admin_action': '#fbbf24'
+                };
+                const stColors = {
+                    'ok': '#34d399', 'recovered': '#34d399', 'approved': '#34d399',
+                    'error': '#f87171', 'exhausted': '#f87171', 'rejected': '#f87171',
+                    'healing': '#facc15', 'pending': '#fbbf24', 'info': '#94a3b8'
+                };
+
+                listEl.innerHTML = logs.map((row, idx) => {
+                    const dc = dirColors[row.direction] || '#94a3b8';
+                    const sc = stColors[(row.status || '').toLowerCase()] || '#94a3b8';
+                    let detailsPretty = row.details_json || '{}';
+                    try { detailsPretty = JSON.stringify(JSON.parse(detailsPretty), null, 2); } catch (_) {}
+                    const hasExtra = (row.thought && row.thought.trim()) || (detailsPretty && detailsPretty !== '{}');
+                    return `
+                        <div style="border-bottom: 1px solid rgba(255,255,255,0.06); padding: 8px 6px;">
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+                                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                    <span style="color: #64748b;">${escapeHtml(row.timestamp_iso || new Date((row.timestamp||0)*1000).toISOString())}</span>
+                                    <span style="padding: 1px 6px; border-radius: 5px; font-size: 10px; font-weight: 700; color: ${dc}; background: rgba(255,255,255,0.06); border: 1px solid ${dc}44;">${escapeHtml(row.direction)}</span>
+                                    <span style="padding: 1px 6px; border-radius: 5px; font-size: 10px; color: #cbd5e1; background: rgba(148,163,184,0.12);">${escapeHtml(row.source_channel)}</span>
+                                    ${row.client_id ? `<span style="padding: 1px 6px; border-radius: 5px; font-size: 10px; color: #7dd3fc; background: rgba(56,189,248,0.1);">${escapeHtml(row.client_id)}</span>` : ''}
+                                    ${row.subsystem ? `<span style="color: #94a3b8; font-size: 11px;">[${escapeHtml(row.subsystem)}]</span>` : ''}
+                                    ${row.action ? `<strong style="color: #e2e8f0;">${escapeHtml(row.action)}</strong>` : ''}
+                                </div>
+                                <div style="display: flex; align-items: center; gap: 8px;">
+                                    <span style="font-size: 10px; font-weight: 700; color: ${sc}; text-transform: uppercase;">${escapeHtml(row.status || 'info')}</span>
+                                    ${hasExtra ? `<button type="button" onclick="toggleAuditRow(${idx})" style="font-size: 10px; padding: 2px 7px; border-radius: 5px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.15); color: #cbd5e1; cursor: pointer;">Details</button>` : ''}
+                                </div>
+                            </div>
+                            <div style="color: #e2e8f0; margin-top: 4px; line-height: 1.45; word-break: break-word;">${escapeHtml(row.summary || '')} <span style="color: #64748b; font-size: 10px;">(by ${escapeHtml(row.actor || 'system')})</span></div>
+                            ${hasExtra ? `
+                                <div id="audit-detail-${idx}" style="display: none; margin-top: 8px; padding: 10px; background: rgba(15, 23, 42, 0.9); border-left: 2px solid ${dc}; border-radius: 6px; white-space: pre-wrap; color: #cbd5e1; font-size: 11px; max-height: 320px; overflow-y: auto;">
+                                    ${row.thought ? `<div style="color: #d8b4fe; margin-bottom: 8px;"><strong>AI Thought / Reasoning:</strong>\n${escapeHtml(row.thought)}</div>` : ''}
+                                    <div><strong>Structured Payload:</strong>\n${escapeHtml(detailsPretty)}</div>
+                                </div>
+                            ` : ''}
+                        </div>
+                    `;
+                }).join('');
+            } catch (e) {
+                console.error("Failed to load AI audit logs:", e);
+            }
+        }
+
+        function downloadCopilotLogs(fmt) {
+            const url = '/api/copilot/logs/download?' + _buildAuditLogQuery({ format: fmt || 'jsonl', limit: '5000' });
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `gavasah_ai_activity.${fmt || 'jsonl'}`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
         }
 
         // ======================================================================
@@ -15166,6 +15410,61 @@ PersistentKeepalive = 25
             self.send_json(200, inv)
             return
 
+        elif parsed.path == '/api/copilot/logs':
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {'error': 'Authentication required'})
+                return
+            if user.get('role') != 'manufacturer':
+                self.send_json(403, {'error': 'Manufacturer permission required'})
+                return
+            qs = parse_qs(parsed.query)
+            res_logs = query_ai_audit_logs(
+                client_id=(qs.get('client_id', [''])[0] or '').strip(),
+                source_channel=(qs.get('channel', [''])[0] or '').strip(),
+                direction=(qs.get('direction', [''])[0] or '').strip(),
+                status=(qs.get('status', [''])[0] or '').strip(),
+                search_q=(qs.get('q', [''])[0] or '').strip(),
+                since_hours=int(qs.get('since_hours', ['0'])[0] or 0),
+                limit=int(qs.get('limit', ['250'])[0] or 250),
+                include_facets=True
+            )
+            self.send_json(200, {'success': True, **res_logs})
+            return
+
+        elif parsed.path == '/api/copilot/logs/download':
+            user = self.get_authenticated_user()
+            if not user:
+                self.send_json(401, {'error': 'Authentication required'})
+                return
+            if user.get('role') != 'manufacturer':
+                self.send_json(403, {'error': 'Manufacturer permission required'})
+                return
+            qs = parse_qs(parsed.query)
+            fmt = (qs.get('format', ['jsonl'])[0] or 'jsonl').strip().lower()
+            if fmt not in ('jsonl', 'csv', 'json', 'txt'):
+                fmt = 'jsonl'
+            res_logs = query_ai_audit_logs(
+                client_id=(qs.get('client_id', [''])[0] or '').strip(),
+                source_channel=(qs.get('channel', [''])[0] or '').strip(),
+                direction=(qs.get('direction', [''])[0] or '').strip(),
+                status=(qs.get('status', [''])[0] or '').strip(),
+                search_q=(qs.get('q', [''])[0] or '').strip(),
+                since_hours=int(qs.get('since_hours', ['0'])[0] or 0),
+                limit=int(qs.get('limit', ['5000'])[0] or 5000),
+                include_facets=False
+            )
+            body_bytes, content_type, ext = format_ai_audit_export(res_logs.get('logs', []), fmt=fmt)
+            stamp = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).strftime('%Y%m%d_%H%M%S')
+            self.send_response(200)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Disposition', f'attachment; filename="gavasah_ai_activity_{stamp}.{ext}"')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body_bytes)))
+            self.end_headers()
+            self.wfile.write(body_bytes)
+            return
+
         else:
             self.send_response(404)
             self.end_headers()
@@ -17649,6 +17948,29 @@ PersistentKeepalive = 25
                 if recs:
                     latest = recs[0]
                     print(f"[✓] [Autonomous Self-Healing] Client '{client_id}' recovered '{latest.get('subsystem')}' autonomously after {latest.get('attempts_taken')} attempt(s)!", flush=True)
+                sh_subs_log = sh_data.get('subsystems') or {}
+                prev_snap = _GATEWAY_SH_LOG_CACHE.setdefault(client_id, {})
+                for sub_k, sub_v in sh_subs_log.items():
+                    if not isinstance(sub_v, dict):
+                        continue
+                    cur_sig = (str(sub_v.get('status') or ''), int(sub_v.get('attempts') or 0), bool(sub_v.get('exhausted')), str(sub_v.get('last_action') or ''))
+                    if prev_snap.get(sub_k) != cur_sig:
+                        prev_snap[sub_k] = cur_sig
+                        st_lbl = str(sub_v.get('status') or 'info')
+                        att_n = int(sub_v.get('attempts') or 0)
+                        if st_lbl != 'idle' or att_n > 0:
+                            log_ai_activity(
+                                source_channel='heartbeat_sh',
+                                direction='gateway_to_ai',
+                                client_id=client_id,
+                                subsystem=sub_k,
+                                actor='gateway_self_healing',
+                                action=f"{st_lbl}_attempt_{att_n}" if st_lbl == 'healing' else st_lbl,
+                                status='exhausted' if sub_v.get('exhausted') else st_lbl,
+                                summary=f"[{sub_k}] {sub_v.get('last_action') or st_lbl} (attempts={att_n})",
+                                details=sub_v,
+                                timestamp=now
+                            )
 
             # Capture Add-on Version in system_dict
             if 'system' in body and isinstance(body['system'], dict) and 'addon_version' in body['system']:
@@ -17680,6 +18002,7 @@ PersistentKeepalive = 25
                             'queued_by': 'autonomous_slot_recovery'
                         })
                         print(f"[SLOT RECOVERY] Client '{client_id}' is running in Slot B! Queuing switch_boot_slot to Slot A (Attempt {slot_attempts}/5)...", flush=True)
+                        log_ai_activity('autonomous_hub', 'ai_to_gateway', f"Queued switch_boot_slot -> Slot A (Attempt {slot_attempts}/5)", client_id=client_id, subsystem='boot_slot', actor='autonomous_slot_recovery', action='switch_boot_slot', status='ok', details={'boot_slot': 'B', 'attempt': slot_attempts}, timestamp=now)
                 else:
                     sys_dict['slot_recovery_exhausted'] = True
                     sys_dict['system_health'] = 'recovery_halted'
@@ -17723,6 +18046,7 @@ PersistentKeepalive = 25
                     })
                     pending_cmd = auto_cmd_payload
                     print(f"[AUTO_UPDATE] Autonomously dispatched '{chosen_action}' for client '{client_id}' on heartbeat pulse.", flush=True)
+                    log_ai_activity('autonomous_hub', 'ai_to_gateway', f"Autonomously queued '{chosen_action}' on heartbeat (installed={sys_dict.get('addon_version')}, latest={sys_dict.get('addon_latest_version')})", client_id=client_id, subsystem='fleet_update', actor='autonomous_fleet_auto_update', action=chosen_action, status='ok', details={'addon_version': sys_dict.get('addon_version'), 'addon_latest_version': sys_dict.get('addon_latest_version')}, timestamp=now)
 
             # Anti-piracy multi-factor hardware & dealer activation verification
             hw_payload = body.get('hardware') if isinstance(body.get('hardware'), dict) else {}
@@ -18721,6 +19045,7 @@ PersistentKeepalive = 25
                 rej_match = re.match(r'^REJECT\s+(\d+)$', up_msg)
 
                 now = int(time.time())
+                now_i = int(time.time())
                 if appr_match:
                     prop_id = appr_match.group(1).strip()
                     ok, exec_msg = execute_copilot_proposal(prop_id, actor='admin_whatsapp')
@@ -18728,6 +19053,7 @@ PersistentKeepalive = 25
                         reply = f"✅ *[GAVASAH AI COPILOT]* Proposal #{prop_id} has been *APPROVED & EXECUTED* by Admin.\n⚡ {exec_msg}"
                     else:
                         reply = f"⚠️ *[GAVASAH AI COPILOT]* Proposal #{prop_id} execution notice:\n{exec_msg}"
+                    log_ai_activity('whatsapp', 'user_to_ai', f"WhatsApp APPROVE #{prop_id}", client_id='ecosystem', subsystem='proposal', actor=from_phone, action='whatsapp_approve', status='ok' if ok else 'error', details={'from': from_phone, 'text': user_msg, 'reply': reply}, timestamp=now_i)
 
                 elif rej_match:
                     prop_id = rej_match.group(1).strip()
@@ -18742,6 +19068,7 @@ PersistentKeepalive = 25
                         reply = f"❌ *[GAVASAH AI COPILOT]* Proposal #{prop_id} has been *REJECTED* by Admin."
                     else:
                         reply = f"⚠️ *[GAVASAH AI COPILOT]* Proposal #{prop_id} was not found or is already resolved."
+                    log_ai_activity('whatsapp', 'user_to_ai', f"WhatsApp REJECT #{prop_id}", client_id='ecosystem', subsystem='proposal', actor=from_phone, action='whatsapp_reject', status='rejected' if rows_affected > 0 else 'error', details={'from': from_phone, 'text': user_msg, 'reply': reply}, timestamp=now_i)
 
                 elif up_msg in ['STATUS', 'FLEET', 'HEALTH']:
                     with DB_LOCK:
@@ -18759,6 +19086,7 @@ PersistentKeepalive = 25
                         f"• Offline / Warning: {offline} 🔴\n"
                         f"• Time: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))}"
                     )
+                    log_ai_activity('whatsapp', 'user_to_ai', f"WhatsApp fleet query: {user_msg}", client_id='fleet', subsystem='chat', actor=from_phone, action='whatsapp_status', status='ok', details={'from': from_phone, 'text': user_msg, 'reply': reply}, timestamp=now_i)
 
                 elif up_msg in ['PROPOSALS', 'PENDING']:
                     with DB_LOCK:
@@ -18772,6 +19100,7 @@ PersistentKeepalive = 25
                         for p in props:
                             lines.append(f"• #{p[0]}: [{p[1]}] {p[2]}\n  👉 Reply *APPROVE {p[0]}* or *REJECT {p[0]}*")
                         reply = "\n".join(lines)
+                    log_ai_activity('whatsapp', 'user_to_ai', f"WhatsApp proposals check ({len(props)} pending)", client_id='ecosystem', subsystem='proposal', actor=from_phone, action='whatsapp_proposals', status='ok', details={'from': from_phone, 'text': user_msg, 'reply': reply}, timestamp=now_i)
 
                 else:
                     ollama_url = 'http://192.168.6.185:11434/api/chat'
@@ -18800,13 +19129,17 @@ PersistentKeepalive = 25
                         'stream': False,
                         'options': {'num_ctx': 16384}
                     }).encode('utf-8')
+                    t_wa0 = time.time()
+                    wa_status = 'ok'
                     try:
                         oreq = urllib.request.Request(ollama_url, data=ollama_payload, headers={'Content-Type': 'application/json'}, method='POST')
                         with urllib.request.urlopen(oreq, timeout=25) as oresp:
                             ores_data = json.loads(oresp.read().decode('utf-8'))
                             reply = ores_data.get('message', {}).get('content', '')
                     except Exception as ex:
+                        wa_status = 'error'
                         reply = f"🤖 *[GAVASAH AI COPILOT]*: Acknowledged: \"{user_msg}\". (LLM note: {ex})"
+                    wa_ms = int((time.time() - t_wa0) * 1000)
 
                     now_wa = int(time.time())
                     with DB_LOCK:
@@ -18817,6 +19150,8 @@ PersistentKeepalive = 25
                                      (f"msg_{now_wa+1}_{os.urandom(2).hex()}", 'ai', reply, now_wa + 1))
                         conn.commit()
                         conn.close()
+                    log_ai_activity('whatsapp', 'user_to_ai', user_msg[:220], client_id='ecosystem', subsystem='chat', actor=from_phone, action='whatsapp_prompt', status='ok', details={'from': from_phone, 'message': user_msg}, timestamp=now_wa)
+                    log_ai_activity('whatsapp', 'ai_to_user', reply[:220], client_id='ecosystem', subsystem='chat', actor='gavasah_ai_copilot', action='whatsapp_reply', status=wa_status, details={'from': from_phone, 'model': 'qwen2.5-coder:7b', 'latency_ms': wa_ms, 'reply': reply}, timestamp=now_wa + 1)
 
                 self.send_json(200, {'success': True, 'reply': reply})
             except Exception as e:
@@ -18901,6 +19236,8 @@ PersistentKeepalive = 25
                 messages_payload.append({'role': 'user', 'content': user_msg})
 
                 best_model = get_optimal_copilot_model()
+                actor_user = user.get('name') or user.get('username') or 'manufacturer'
+                log_ai_activity('web_chat', 'user_to_ai', user_msg[:220], client_id='ecosystem', subsystem='chat', actor=actor_user, action='chat_prompt', status='ok', details={'message': user_msg, 'model': best_model}, timestamp=now)
                 ctx_size = 16384 if '14b' in best_model else 32768
                 ollama_payload = json.dumps({
                     'model': best_model,
@@ -18920,13 +19257,17 @@ PersistentKeepalive = 25
                 }).encode('utf-8')
                 
                 ai_reply = "AI response unavailable."
+                ai_chat_status = 'ok'
+                t_chat0 = time.time()
                 try:
                     oreq = urllib.request.Request(ollama_url, data=ollama_payload, headers={'Content-Type': 'application/json'}, method='POST')
                     with urllib.request.urlopen(oreq, timeout=120) as oresp:
                         ores_data = json.loads(oresp.read().decode('utf-8'))
                         ai_reply = ores_data.get('message', {}).get('content', '')
                 except Exception as ex:
+                    ai_chat_status = 'error'
                     ai_reply = f"⚠️ [Ollama Inference Notice]: {ex}. Please verify VM 307 (192.168.6.185:11434)."
+                chat_latency_ms = int((time.time() - t_chat0) * 1000)
 
                 # Extract model thinking / reasoning process if present
                 thought_content = ""
@@ -19016,6 +19357,7 @@ PersistentKeepalive = 25
                                  (f"msg_{now_ai}_{os.urandom(2).hex()}", 'ai', ai_reply, thought_content, now_ai))
                     conn.commit()
                     conn.close()
+                log_ai_activity('web_chat', 'ai_to_user', ai_reply[:240], client_id=created_proposal and 'proposal_' + str(created_proposal) or 'ecosystem', subsystem='chat', actor='gavasah_ai_copilot', action='chat_reply', status=ai_chat_status, thought=thought_content, details={'prompt': user_msg, 'reply': ai_reply, 'model': best_model, 'latency_ms': chat_latency_ms, 'proposal_id': created_proposal}, timestamp=now_ai)
 
                 self.send_json(200, {'success': True, 'reply': ai_reply, 'thought': thought_content, 'proposal_id': created_proposal})
             except Exception as e:
@@ -19065,6 +19407,7 @@ PersistentKeepalive = 25
                                     (f"msg_{now+1}_{os.urandom(2).hex()}", 'ai', ai_msg, now + 1))
                         conn.commit()
                         conn.close()
+                    log_ai_activity('proposal', 'admin_action', f"Rejected proposal #{prop_id}: {p_summary}", client_id=target_cid, subsystem='proposal', actor=actor_name, action='reject_proposal', status='rejected', details={'proposal_id': prop_id, 'summary': p_summary}, timestamp=now)
                     self.send_json(200, {'success': True, 'proposal_id': prop_id, 'status': 'rejected'})
             except Exception as e:
                 self.send_json(500, {'error': str(e)})
@@ -19082,6 +19425,8 @@ PersistentKeepalive = 25
                 current = get_copilot_autonomy_mode()
                 new_state = data.get('enabled') if 'enabled' in data else not current
                 set_copilot_autonomy_mode(new_state)
+                actor_t = user.get('name') or user.get('username') or 'manufacturer'
+                log_ai_activity('autonomy', 'admin_action', f"AI Autonomy {'ENABLED' if new_state else 'DISABLED'}", client_id='ecosystem', subsystem='governance', actor=actor_t, action='toggle_autonomy', status='ok', details={'autonomy_enabled': bool(new_state)})
                 self.send_json(200, {'success': True, 'autonomy_enabled': new_state})
             except Exception as e:
                 self.send_json(500, {'error': str(e)})
@@ -19118,6 +19463,8 @@ PersistentKeepalive = 25
                 data = json.loads(body_bytes.decode('utf-8')) if body_bytes else {}
                 cid = data.get('client_id', 'vajju-vja-house')
                 res = diagnose_gateway_live(cid)
+                actor_d = user.get('name') or user.get('username') or 'manufacturer'
+                log_ai_activity('diagnostics', 'ai_to_gateway', res.get('summary') or f"Diagnosed gateway '{cid}'", client_id=cid, subsystem='diagnostics', actor=actor_d, action='diagnose_gateway_live', status='ok', details=res)
                 self.send_json(200, {'success': True, 'diagnostics': res})
             except Exception as e:
                 self.send_json(500, {'error': str(e)})
@@ -19540,6 +19887,154 @@ def get_pve_cluster_inventory():
         'storages': storages
     }
 
+def log_client_event(client_id, level, evt_type, message, source='system'):
+    """Persists a structured client gateway event into client_logs."""
+    try:
+        now = int(time.time())
+        with DB_LOCK:
+            conn = get_db_connection()
+            conn.execute(
+                "INSERT INTO client_logs (id, client_id, timestamp, level, type, message, source) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (f"clog_{now}_{os.urandom(3).hex()}", str(client_id or ''), now, str(level or 'INFO'), str(evt_type or 'EVENT'), str(message or ''), str(source or 'system'))
+            )
+            conn.commit()
+            conn.close()
+    except Exception:
+        pass
+
+
+def log_ai_activity(source_channel, direction, summary, client_id='', subsystem='', actor='ai_copilot', action='', status='info', thought='', details=None, timestamp=None):
+    """Records every AI interaction, gateway event, self-healing step, and command execution cleanly for UI review and export."""
+    try:
+        ts = int(timestamp or time.time())
+        tz_ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+        ts_iso = datetime.datetime.fromtimestamp(ts, tz_ist).isoformat()
+        eid = f"ai_{ts}_{os.urandom(3).hex()}"
+        if isinstance(details, str):
+            details_str = details
+        else:
+            details_str = json.dumps(details if details is not None else {}, ensure_ascii=False, default=str)
+
+        with DB_LOCK:
+            conn = get_db_connection()
+            conn.execute(
+                "INSERT INTO ai_audit_logs (id, timestamp, timestamp_iso, source_channel, direction, client_id, subsystem, actor, action, status, summary, thought, details_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (eid, ts, ts_iso, str(source_channel or 'system'), str(direction or 'ai_internal'), str(client_id or ''), str(subsystem or ''), str(actor or ''), str(action or ''), str(status or 'info'), str(summary or ''), str(thought or ''), details_str)
+            )
+            conn.commit()
+            conn.close()
+
+        row_obj = {
+            'id': eid,
+            'timestamp': ts,
+            'timestamp_iso': ts_iso,
+            'source_channel': str(source_channel or 'system'),
+            'direction': str(direction or 'ai_internal'),
+            'client_id': str(client_id or ''),
+            'subsystem': str(subsystem or ''),
+            'actor': str(actor or ''),
+            'action': str(action or ''),
+            'status': str(status or 'info'),
+            'summary': str(summary or ''),
+            'thought': str(thought or ''),
+            'details': details if not isinstance(details, str) else details_str,
+        }
+        with _AI_AUDIT_FILE_LOCK:
+            os.makedirs(LOGS_DIR, exist_ok=True)
+            with open(AI_AUDIT_LOG_FILE, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(row_obj, ensure_ascii=False, default=str) + '\n')
+    except Exception as e:
+        print(f"[!] log_ai_activity error: {e}", flush=True)
+
+
+def query_ai_audit_logs(client_id='', source_channel='', direction='', status='', search_q='', since_hours=0, limit=250, include_facets=True):
+    """Queries ai_audit_logs using unified filter predicates for both the web console and file downloads."""
+    clauses = []
+    params = []
+    if client_id:
+        clauses.append("client_id = ?")
+        params.append(client_id)
+    if source_channel:
+        clauses.append("source_channel = ?")
+        params.append(source_channel)
+    if direction:
+        clauses.append("direction = ?")
+        params.append(direction)
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if since_hours and since_hours > 0:
+        clauses.append("timestamp >= ?")
+        params.append(int(time.time()) - int(since_hours) * 3600)
+    if search_q:
+        like_q = f"%{search_q}%"
+        clauses.append("(summary LIKE ? OR client_id LIKE ? OR action LIKE ? OR subsystem LIKE ? OR actor LIKE ? OR details_json LIKE ? OR thought LIKE ?)")
+        params.extend([like_q] * 7)
+
+    where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    safe_limit = max(1, min(10000, int(limit or 250)))
+    with DB_LOCK:
+        conn = get_db_connection()
+        total_cnt = int(conn.execute(f"SELECT COUNT(*) FROM ai_audit_logs{where_sql}", tuple(params)).fetchone()[0])
+        rows = [dict(r) for r in conn.execute(
+            f"SELECT id, timestamp, timestamp_iso, source_channel, direction, client_id, subsystem, actor, action, status, summary, thought, details_json "
+            f"FROM ai_audit_logs{where_sql} ORDER BY timestamp DESC, rowid DESC LIMIT ?",
+            tuple(params) + (safe_limit,)
+        ).fetchall()]
+        clients = []
+        if include_facets:
+            clients = [r[0] for r in conn.execute("SELECT DISTINCT client_id FROM ai_audit_logs WHERE client_id IS NOT NULL AND client_id != '' ORDER BY client_id ASC").fetchall()]
+        conn.close()
+    res = {'logs': rows, 'total_matching': total_cnt}
+    if include_facets:
+        res['clients'] = clients
+    return res
+
+
+def format_ai_audit_export(rows, fmt='jsonl'):
+    """Formats AI audit log rows cleanly as JSONL, JSON, CSV, or plain TXT for offline analysis."""
+    if fmt == 'csv':
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(['id', 'timestamp', 'timestamp_iso', 'direction', 'source_channel', 'client_id', 'subsystem', 'actor', 'action', 'status', 'summary', 'thought', 'details_json'])
+        for r in rows:
+            writer.writerow([r.get(k, '') for k in ('id', 'timestamp', 'timestamp_iso', 'direction', 'source_channel', 'client_id', 'subsystem', 'actor', 'action', 'status', 'summary', 'thought', 'details_json')])
+        return buf.getvalue().encode('utf-8-sig'), 'text/csv; charset=utf-8', 'csv'
+    if fmt == 'json':
+        out = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item['details'] = json.loads(item.pop('details_json') or '{}')
+            except Exception:
+                item['details'] = item.pop('details_json', '{}')
+            out.append(item)
+        return json.dumps(out, indent=2, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8', 'json'
+    if fmt == 'txt':
+        lines = []
+        for r in rows:
+            lines.append(f"[{r.get('timestamp_iso')}] [{r.get('direction')}] [{r.get('source_channel')}] client={r.get('client_id') or '-'} sub={r.get('subsystem') or '-'} actor={r.get('actor') or '-'} action={r.get('action') or '-'} status={r.get('status') or '-'}")
+            lines.append(f"  Summary: {r.get('summary') or ''}")
+            if (r.get('thought') or '').strip():
+                lines.append(f"  Thought: {r.get('thought').strip()}")
+            if (r.get('details_json') or '{}') != '{}':
+                lines.append(f"  Details: {r.get('details_json')}")
+            lines.append("-" * 100)
+        return ("\n".join(lines) + "\n").encode('utf-8'), 'text/plain; charset=utf-8', 'txt'
+
+    # Default JSONL (one complete JSON object per line)
+    jlines = []
+    for r in rows:
+        item = dict(r)
+        try:
+            item['details'] = json.loads(item.pop('details_json') or '{}')
+        except Exception:
+            item['details'] = item.pop('details_json', '{}')
+        jlines.append(json.dumps(item, ensure_ascii=False))
+    return ("\n".join(jlines) + ("\n" if jlines else "")).encode('utf-8'), 'application/x-ndjson; charset=utf-8', 'jsonl'
+
+
 def execute_pve_action(node, action, target_type='qemu', vmid=None, params=None, actor='autonomous_ai_copilot'):
     """
     Executes administrative actions directly across the Proxmox VE cluster:
@@ -19578,6 +20073,7 @@ def execute_pve_action(node, action, target_type='qemu', vmid=None, params=None,
             ok, res = pve_api_request(endpoint, method='POST', post_data={})
             status_msg = f"Proxmox VM {vmid} on node '{node}': action '{clean_act}' dispatched (UPID: {res})." if ok else f"Proxmox VM {vmid} error: {res}"
             print(f"[PVE_AUTONOMOUS] {status_msg}", flush=True)
+            log_ai_activity('proxmox_exec', 'ai_to_proxmox', status_msg, client_id=f"pve:{node}:{vmid}", subsystem='proxmox', actor=actor, action=f"vm_{clean_act}", status='ok' if ok else 'error', details={'node': node, 'vmid': vmid, 'type': 'qemu', 'result': res}, timestamp=now)
             return ok, status_msg
 
         # 2. Container Lifecycle
@@ -19586,6 +20082,7 @@ def execute_pve_action(node, action, target_type='qemu', vmid=None, params=None,
             ok, res = pve_api_request(endpoint, method='POST', post_data={})
             status_msg = f"Proxmox LXC {vmid} on node '{node}': action '{clean_act}' dispatched (UPID: {res})." if ok else f"Proxmox LXC {vmid} error: {res}"
             print(f"[PVE_AUTONOMOUS] {status_msg}", flush=True)
+            log_ai_activity('proxmox_exec', 'ai_to_proxmox', status_msg, client_id=f"pve:{node}:{vmid}", subsystem='proxmox', actor=actor, action=f"lxc_{clean_act}", status='ok' if ok else 'error', details={'node': node, 'vmid': vmid, 'type': 'lxc', 'result': res}, timestamp=now)
             return ok, status_msg
 
         # 3. Node Status
@@ -19736,10 +20233,12 @@ def execute_gateway_command(client_id, action, command=None, params=None, actor=
 
         full_msg = f"Dispatched '{action}' to gateway '{client_id}' via instant MQTT topic '{topic}' & telemetry queue.{ssh_res_str}"
         print(f"[COPILOT_EXEC_GATEWAY] {full_msg}", flush=True)
+        log_ai_activity('gateway_exec', 'ai_to_gateway', full_msg[:260], client_id=client_id, subsystem='autonomous_engine', actor=actor, action=action, status='ok', details={'topic': topic, 'command': command, 'params': params or {}, 'ssh_result': ssh_res_str}, timestamp=now)
         return True, full_msg
 
     except Exception as e:
         print(f"[!] execute_gateway_command error: {e}", flush=True)
+        log_ai_activity('gateway_exec', 'ai_to_gateway', f"Command '{action}' failed for '{client_id}': {e}", client_id=str(client_id or ''), subsystem='autonomous_engine', actor=actor, action=action, status='error', details={'error': str(e), 'command': command})
         return False, str(e)
 
 def execute_copilot_proposal(prop_id, actor='admin'):
@@ -19932,6 +20431,8 @@ def set_subsystem_escalation_stage(client_id: str, subsystem: str, stage: str):
             )
             conn.commit()
             conn.close()
+        if stage != 'none':
+            log_ai_activity('escalation', 'ai_to_user', f"Subsystem '{subsystem}' on '{client_id}' escalated to tier '{stage}'", client_id=client_id, subsystem=subsystem, actor='telemetry_watchdog', action=f'escalate_{stage}', status='exhausted', details={'stage': stage}, timestamp=now)
     except Exception as e:
         print(f"[!] set_subsystem_escalation_stage error: {e}", flush=True)
 
@@ -19993,6 +20494,7 @@ def increment_subsystem_recovery_cycle(client_id: str, subsystem: str):
                 )
             conn.commit()
             conn.close()
+            log_ai_activity('escalation', 'gateway_to_ai', f"Subsystem '{subsystem}' recovered on '{client_id}' (cycle {attempts}/5, suspended={suspended})", client_id=client_id, subsystem=subsystem, actor='telemetry_watchdog', action='subsystem_recovered', status='recovered', details={'recovery_attempts': attempts, 'notifications_suspended': suspended}, timestamp=now)
             return attempts, suspended
     except Exception as e:
         print(f"[!] increment_subsystem_recovery_cycle error: {e}", flush=True)
@@ -20405,6 +20907,7 @@ def start_telemetry_alert_watchdog():
                             send_whatsapp_alert_to_contacts(cid, chr(10).join(lines))
 
                         PREV_HEARTBEAT_STATUS[cid] = curr_hb_status
+                        log_ai_activity('autonomous_hub', 'gateway_to_ai', f"Gateway '{cid}' heartbeat state: {prev_hb_status} -> {curr_hb_status}", client_id=cid, subsystem='heartbeat', actor='telemetry_watchdog', action=f'hb_{curr_hb_status.lower()}', status='recovered' if curr_hb_status == 'ONLINE' else ('error' if curr_hb_status == 'OFFLINE' else 'info'), details={'prev_status': prev_hb_status, 'new_status': curr_hb_status, 'seconds_since_hb': diff}, timestamp=now)
 
                 # -------------------------------------------------------------
                 # 2. Check Integration Status where auto recovery failed
@@ -20559,16 +21062,18 @@ def start_telemetry_alert_watchdog():
                             new_ai = ai_attempts + 1
                             update_subsystem_ai_attempt(cid, sub_key, new_ai)
                             try:
-                                dispatch_remote_client_command(
-                                    cid, 
-                                    action='ai_remediate_subsystem', 
-                                    command=f"ha core reload {sub_key}", 
-                                    params={'subsystem': sub_key, 'attempt': new_ai}, 
+                                ok_ai_cmd, msg_ai_cmd = execute_gateway_command(
+                                    cid,
+                                    action='ai_remediate_subsystem',
+                                    command='',
+                                    params={'subsystem': sub_key, 'attempt': new_ai},
                                     actor='autonomous_ai_copilot'
                                 )
                                 log_client_event(cid, 'WARNING', 'AI_HEALING', f"Autonomous AI remediation attempt {new_ai}/5 for subsystem '{sub_key}' dispatched.", 'ai_copilot')
+                                log_ai_activity('self_healing_cloud', 'ai_to_gateway', f"Cloud AI remediation attempt {new_ai}/5 for '{sub_key}' ({msg_ai_cmd})", client_id=cid, subsystem=sub_key, actor='autonomous_ai_copilot', action=f'ai_remediate_{new_ai}', status='ok' if ok_ai_cmd else 'error', details={'attempt': new_ai, 'dispatch_msg': msg_ai_cmd}, timestamp=now)
                             except Exception as ex_ai:
                                 print(f"[!] AI remediation dispatch error: {ex_ai}", flush=True)
+                                log_ai_activity('self_healing_cloud', 'ai_to_gateway', f"Cloud AI remediation attempt {new_ai}/5 error: {ex_ai}", client_id=cid, subsystem=sub_key, actor='autonomous_ai_copilot', action=f'ai_remediate_{new_ai}', status='error', details={'attempt': new_ai, 'error': str(ex_ai)}, timestamp=now)
                         # ZERO notifications sent while AI attempts are active!
                         continue
 
@@ -20730,6 +21235,33 @@ def start_mqtt_telemetry_subscriber():
                 return
 
             now = int(time.time())
+            if topic.endswith('/events'):
+                evt_name = str(payload.get('event') or 'gateway_event')
+                sub_name = str(payload.get('subsystem') or 'system')
+                attempts = int(payload.get('attempts') or 1)
+                reason = str(payload.get('reason') or '')
+                with DB_LOCK:
+                    conn = get_db_connection()
+                    conn.execute(
+                        "INSERT INTO copilot_events (id, client_id, subsystem, event_type, attempt_count, details_json, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (f"evt_{now}_{os.urandom(3).hex()}", cid, sub_name, evt_name, attempts, json.dumps(payload), int(payload.get('timestamp') or now))
+                    )
+                    conn.commit()
+                    conn.close()
+                log_ai_activity(
+                    source_channel='mqtt_event',
+                    direction='gateway_to_ai',
+                    summary=f"Gateway '{cid}' emitted '{evt_name}' for '{sub_name}' ({attempts} attempts): {reason}",
+                    client_id=cid,
+                    subsystem=sub_name,
+                    actor='gateway_agent',
+                    action=evt_name,
+                    status='exhausted' if 'exhausted' in evt_name else 'info',
+                    details=payload,
+                    timestamp=int(payload.get('timestamp') or now)
+                )
+                return
+
             with DB_LOCK:
                 conn = get_db_connection()
                 cur = conn.cursor()
