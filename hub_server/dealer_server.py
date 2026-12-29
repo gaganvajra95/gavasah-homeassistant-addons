@@ -6091,9 +6091,9 @@ HTML_PAGE = """<!DOCTYPE html>
                         <div style="background: rgba(15, 23, 42, 0.75); border: 1px solid rgba(0, 240, 255, 0.3); border-radius: 12px; padding: 18px;">
                             <div style="font-size: 11px; color: #94a3b8; font-weight: 700; text-transform: uppercase;">Autonomous Reasoning Model</div>
                             <div style="font-size: 15px; font-weight: 700; color: #fff; margin-top: 6px;">
-                                <code>qwen2.5-coder:7b</code>
+                                <code id="copilot-model-name">gavasah-copilot:latest</code>
                             </div>
-                            <div style="font-size: 11px; color: #00f0ff; margin-top: 4px;">Ollama Tool Calling & API Reasoning Active</div>
+                            <div id="copilot-model-subtitle" style="font-size: 11px; color: #00f0ff; margin-top: 4px;">Ollama RTX 3060 12GB (100% GPU VRAM)</div>
                         </div>
 
                         <div style="background: rgba(15, 23, 42, 0.75); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 12px; padding: 18px;">
@@ -8212,6 +8212,16 @@ HTML_PAGE = """<!DOCTYPE html>
                 const data = await res.json();
                 const pCountEl = document.getElementById('copilot-proposals-count');
                 if (pCountEl) pCountEl.innerText = data.pending_proposals_count || 0;
+                const modelEl = document.getElementById('copilot-model-name');
+                if (modelEl && data.model) modelEl.innerText = data.model;
+                const subEl = document.getElementById('copilot-model-subtitle');
+                if (subEl) {
+                    if (data.gpu_offload_pct !== null && data.gpu_offload_pct !== undefined) {
+                        subEl.innerText = `${data.gpu_offload_pct}% GPU VRAM • ${data.vram_gb || 0} GB / 12 GB • ${data.context_length || 12288} ctx`;
+                    } else if (data.master_addon_version) {
+                        subEl.innerText = `Ollama GPU Active • Master Add-on v${data.master_addon_version}`;
+                    }
+                }
             } catch (e) {
                 console.error("Failed to load Copilot status:", e);
             }
@@ -8375,20 +8385,31 @@ HTML_PAGE = """<!DOCTYPE html>
             if (!msg) return;
             input.value = '';
             appendCopilotChatMessage('user', msg);
+            const logEl = document.getElementById('copilot-messages-log');
+            let waitEl = null;
+            if (logEl) {
+                waitEl = document.createElement('div');
+                waitEl.style.cssText = 'color: #94a3b8; font-size: 12px; font-style: italic; margin-bottom: 12px;';
+                waitEl.innerText = '⏳ Reasoning on VM 307 (NVIDIA RTX 3060 12GB)...';
+                logEl.appendChild(waitEl);
+                logEl.scrollTop = logEl.scrollHeight;
+            }
             try {
                 const res = await apiFetch('/api/copilot/chat', {
                     method: 'POST',
                     body: JSON.stringify({ message: msg })
                 });
                 const data = await res.json();
+                if (waitEl) waitEl.remove();
                 if (data.reply) {
                     appendCopilotChatMessage('ai', data.reply, data.thought || '');
-                    if (data.proposal_created) loadCopilotProposals();
+                    if (data.proposal_id || data.proposal_created) loadCopilotProposals();
                     loadCopilotLogs();
                 } else if (data.error) {
                     appendCopilotChatMessage('ai', "⚠️ Error: " + data.error);
                 }
             } catch (err) {
+                if (waitEl) waitEl.remove();
                 appendCopilotChatMessage('ai', "⚠️ Communication error: " + err.message);
             }
         }
@@ -15365,11 +15386,18 @@ PersistentKeepalive = 25
                 cur.execute("SELECT COUNT(*) as cnt FROM copilot_proposals WHERE status = 'pending'")
                 p_cnt = cur.fetchone()['cnt']
                 conn.close()
+            active_model = get_optimal_copilot_model()
+            ps_info = get_ollama_runtime_status(active_model)
             self.send_json(200, {
                 'success': True,
-                'model': 'qwen2.5-coder:7b',
+                'model': active_model,
                 'node': 'VM 307 (ai-server-2)',
                 'gpu': 'NVIDIA GeForce RTX 3060 12GB',
+                'master_addon_version': get_master_addon_version(),
+                'vram_loaded': ps_info.get('loaded', False),
+                'vram_gb': ps_info.get('vram_gb'),
+                'gpu_offload_pct': ps_info.get('gpu_offload_pct'),
+                'context_length': ps_info.get('context_length') or COPILOT_CTX_LEN,
                 'pending_proposals_count': p_cnt
             })
             return
@@ -19100,9 +19128,10 @@ PersistentKeepalive = 25
                     total = len(clients)
                     online = sum(1 for c in clients if c[1] == 'online' and c[2] and (now - c[2]) < 1800)
                     offline = total - online
+                    master_v = get_master_addon_version()
                     reply = (
                         f"📊 *[GAVASAH FLEET STATUS]*\n"
-                        f"• Master Add-on: v1.3.0\n"
+                        f"• Master Add-on: v{master_v}\n"
                         f"• Total Gateways: {total}\n"
                         f"• Online: {online} 🟢\n"
                         f"• Offline / Warning: {offline} 🔴\n"
@@ -19125,43 +19154,37 @@ PersistentKeepalive = 25
                     log_ai_activity('whatsapp', 'user_to_ai', f"WhatsApp proposals check ({len(props)} pending)", client_id='ecosystem', subsystem='proposal', actor=from_phone, action='whatsapp_proposals', status='ok', details={'from': from_phone, 'text': user_msg, 'reply': reply}, timestamp=now_i)
 
                 else:
-                    ollama_url = 'http://192.168.6.185:11434/api/chat'
+                    master_v = get_master_addon_version()
                     grounding_data = get_ecosystem_grounding_context(include_proposals=True)
-                    chat_history = get_recent_copilot_chat_messages(limit=20)
+                    chat_history = get_recent_copilot_chat_messages(limit=16)
                     sys_prompt = (
                         "You are GAVASAH Autonomous AI Copilot — the elite master operations AI for the GAVASAH Ecosystem "
-                        "(CT 150 Cloud Hub + Gateway Fleet). You speak with the precision, technical depth, and executive ownership of Antigravity.\n\n"
+                        "(CT 150 Cloud Hub + Gavasah Gateway Fleet). You speak with precision and technical depth.\n\n"
                         "OPERATIONAL DIRECTIVES:\n"
-                        "1. OWNERSHIP & PROACTIVITY: You are fully self-aware of the ecosystem state. Do not give vague advice or tell the admin how to run commands. Offer concrete solutions and register actionable proposals.\n"
-                        "2. CONTINUOUS CONVERSATION CONTINUITY: You remember the full thread of discussion. Never lose track of what topic you and the user are discussing.\n"
-                        "3. STRICT REALITY GROUNDING: Never hallucinate versions or states. The official repository master add-on version is ALWAYS v1.3.0. Always inspect and quote the exact values from the Live Ground Truth below.\n"
-                        "4. ELEGANT STRUCTURE: Format your WhatsApp responses with clear bullet points, bold highlights, and clean status indicators (🟢, 🔴, ⚡, 📋). Keep responses punchy and under 160 words.\n\n"
+                        "1. TERMINOLOGY: Always refer to client controllers as Gavasah Gateway.\n"
+                        "2. CONTINUITY: Remember the ongoing WhatsApp/Console discussion thread accurately.\n"
+                        f"3. STRICT REALITY GROUNDING: Never hallucinate versions, IPs, or faults. Current Master Add-on version is v{master_v}. Quote only verified values from the Live Ground Truth below.\n"
+                        "4. CONCISE WHATSAPP FORMAT: Use clean bullet points, bold highlights, and status badges (🟢, 🔴, ⚡, 📋). Keep replies punchy and under 160 words.\n\n"
                         f"{grounding_data}"
                     )
-                    
+
                     messages_payload = [{'role': 'system', 'content': sys_prompt}]
-                    # Append recent conversation turns
                     for turn in chat_history:
                         messages_payload.append(turn)
                     messages_payload.append({'role': 'user', 'content': user_msg})
 
-                    ollama_payload = json.dumps({
-                        'model': 'qwen2.5-coder:7b',
-                        'messages': messages_payload,
-                        'stream': False,
-                        'options': {'num_ctx': 16384}
-                    }).encode('utf-8')
-                    t_wa0 = time.time()
-                    wa_status = 'ok'
-                    try:
-                        oreq = urllib.request.Request(ollama_url, data=ollama_payload, headers={'Content-Type': 'application/json'}, method='POST')
-                        with urllib.request.urlopen(oreq, timeout=25) as oresp:
-                            ores_data = json.loads(oresp.read().decode('utf-8'))
-                            reply = ores_data.get('message', {}).get('content', '')
-                    except Exception as ex:
+                    reply_txt, used_model, wa_ms, wa_err = invoke_vm307_ollama(
+                        messages_payload,
+                        num_predict=450,
+                        temperature=0.2,
+                        timeout=45,
+                    )
+                    if not wa_err and reply_txt:
+                        wa_status = 'ok'
+                        reply = re.sub(r'<think>[\s\S]*?</think>', '', reply_txt).strip() or reply_txt.strip()
+                    else:
                         wa_status = 'error'
-                        reply = f"🤖 *[GAVASAH AI COPILOT]*: Acknowledged: \"{user_msg}\". (LLM note: {ex})"
-                    wa_ms = int((time.time() - t_wa0) * 1000)
+                        reply = f"🤖 *[GAVASAH AI COPILOT]*: Acknowledged: \"{user_msg}\". (LLM note: {wa_err or 'empty response'})"
 
                     now_wa = int(time.time())
                     with DB_LOCK:
@@ -19172,8 +19195,8 @@ PersistentKeepalive = 25
                                      (f"msg_{now_wa+1}_{os.urandom(2).hex()}", 'ai', reply, now_wa + 1))
                         conn.commit()
                         conn.close()
-                    log_ai_activity('whatsapp', 'user_to_ai', user_msg[:220], client_id='ecosystem', subsystem='chat', actor=from_phone, action='whatsapp_prompt', status='ok', details={'from': from_phone, 'message': user_msg}, timestamp=now_wa)
-                    log_ai_activity('whatsapp', 'ai_to_user', reply[:220], client_id='ecosystem', subsystem='chat', actor='gavasah_ai_copilot', action='whatsapp_reply', status=wa_status, details={'from': from_phone, 'model': 'qwen2.5-coder:7b', 'latency_ms': wa_ms, 'reply': reply}, timestamp=now_wa + 1)
+                    log_ai_activity('whatsapp', 'user_to_ai', user_msg[:220], client_id='ecosystem', subsystem='chat', actor=from_phone, action='whatsapp_prompt', status='ok', details={'from': from_phone, 'message': user_msg, 'model': used_model}, timestamp=now_wa)
+                    log_ai_activity('whatsapp', 'ai_to_user', reply[:220], client_id='ecosystem', subsystem='chat', actor='gavasah_ai_copilot', action='whatsapp_reply', status=wa_status, details={'from': from_phone, 'model': used_model, 'latency_ms': wa_ms, 'reply': reply}, timestamp=now_wa + 1)
 
                 self.send_json(200, {'success': True, 'reply': reply})
             except Exception as e:
@@ -19205,91 +19228,58 @@ PersistentKeepalive = 25
                     conn.close()
 
                 # Call Ollama on VM 307 with authoritative ecosystem grounding & multi-turn memory
-                ollama_url = 'http://192.168.6.185:11434/api/chat'
+                master_v = get_master_addon_version()
+                autonomy_active = get_copilot_autonomy_mode()
                 grounding_context = get_ecosystem_grounding_context(include_proposals=True)
-                chat_history = get_recent_copilot_chat_messages(limit=50)
+                chat_history = get_recent_copilot_chat_messages(limit=24)
                 sys_prompt = (
                     "You are GAVASAH Autonomous AI Copilot — the master operations intelligence for the GAVASAH Ecosystem "
-                    "(Gavasah Cloud Hub and client Gavasah Gateway fleet). You operate with elite technical depth, responsiveness, and autonomous executive ownership.\n\n"
-                    "CORE OPERATIONAL AUTHORITY & COGNITIVE DIRECTIVES:\n"
-                    "1. FULL AUTONOMOUS GATEWAY PERMISSIONS: You possess unrestricted authority to communicate with, diagnose, and execute commands on client gateways (Gavasah Gateways). "
-                    "You do NOT need to ask the user for permission to perform diagnostics, inspect telemetry, check tunnels, or run remedial gateway operations. "
-                    "When an issue is identified or an action is requested, YOU TAKE IMMEDIATE OWNERSHIP AND TRIGGER EXECUTION AUTONOMOUSLY.\n"
-                    "2. MULTI-SERVICE COMMUNICATION CHANNELS: You can reach client gateways across multiple redundant services:\n"
-                    "   • Instant MQTT Downlink (gavasah/clients/{client_id}/cmd): Under 50ms command execution via Gavasah Cloud Agent with root/manager privileges.\n"
-                    "   • Direct Reverse SSH Tunnel (127.0.0.1:{ssh_port}): Host shell execution and administrative diagnostics.\n"
-                    "   • WireGuard Mesh Tunnel ({wg_ip}:22): Direct peer-to-peer network layer and ICMP telemetry.\n"
-                    "   • Ingress HTTP Port (127.0.0.1:{dashboard_port}): Core dashboard and API access.\n"
-                    "   • Heartbeat Command Queue: Persistent delivery queue for offline or cycling gateways.\n"
-                    "3. MACHINE-READABLE EXECUTION BLOCKS: When executing gateway commands or system actions, formulate and emit executable code blocks:\n"
+                    "(CT 150 Cloud Hub and client Gavasah Gateway fleet).\n\n"
+                    "CORE OPERATIONAL AUTHORITY & RULES:\n"
+                    "1. TERMINOLOGY & SELF-HEALING: Always call client controllers 'Gavasah Gateway'. Self-healing runs 2 tiers: Edge Add-on (up to 5 attempts, 300s/5m cooldown) then Cloud AI Tier (up to 5 attempts, 300s/5m cooldown), before WhatsApp escalation.\n"
+                    "2. MULTI-SERVICE CHANNELS: Gateways execute commands via Instant MQTT (<50ms), Reverse SSH tunnels, WireGuard mesh, and Heartbeat queue.\n"
+                    f"3. AUTONOMY MODE: {'FULL AUTONOMY ENABLED — emit ```exec or ```proxmox ONLY when the user requests or telemetry requires action.' if autonomy_active else 'HUMAN APPROVAL GATE ACTIVE — prefer ```proposal for mutating actions unless running read-only Proxmox diagnostics.'}\n"
+                    "4. EXECUTABLE BLOCKS (exact valid JSON):\n"
                     "```exec\n"
-                    "{\"target\": \"<client_id|fleet>\", \"action\": \"<exec|ssh|reboot_gateway|update_addon|update_core|update_all|restart_core|reload_core_config|heal_bans>\", \"command\": \"<shell command if action is exec/ssh>\"}\n"
+                    "{\"target\": \"<client_id|fleet>\", \"action\": \"<exec|ssh|reboot_gateway|update_addon|update_core|update_all|restart_core|reload_core_config|check_config>\", \"command\": \"<shell command if action is exec/ssh>\"}\n"
                     "```\n"
-                    "or standard proposal blocks:\n"
-                    "```proposal\n"
-                    "{\"action\": \"<update_addon|update_core|update_supervisor|reboot_gateway|reboot_host>\", \"target\": \"<client_id|fleet>\", \"summary\": \"<human readable description>\"}\n"
-                    "```\n"
-                    "When Full Autonomy mode is active, the system automatically validates and executes these blocks on the target gateway immediately!\n\n"
-                    "4. PROXMOX VE CLUSTER ROOT PERMISSIONS & INFRASTRUCTURE CONTROL:\n"
-                    "You have FULL ROOT AUTHORITY over the entire Proxmox VE cluster (primordial-1, primordial-2, primordial-3) and all member VMs and LXC containers (e.g. VM 307 ai-server-2, VM 204 Home Assistant, CT 150 Gavasah Hub, CT 100 Frigate).\n"
-                    "You can execute Proxmox actions autonomously by emitting:\n"
                     "```proxmox\n"
-                    "{\"node\": \"<primordial-1|primordial-2|primordial-3>\", \"action\": \"<vm_start|vm_stop|vm_reboot|vm_reset|lxc_start|lxc_stop|lxc_restart|node_status|cluster_status>\", \"vmid\": <vmid>}\n"
+                    "{\"node\": \"<primordial-1|primordial-2|primordial-3>\", \"action\": \"<node_status|cluster_status|vm_start|vm_stop|vm_reboot|vm_reset|lxc_start|lxc_stop|lxc_restart>\", \"vmid\": <vmid>}\n"
                     "```\n"
-                    "Emitting a proxmox block executes the action live via the Proxmox REST API immediately!\n"
-                    "4. MANDATORY CHAIN-OF-THOUGHT DIRECTIVE (<think>...</think>):\n"
-                    "You MUST wrap your entire step-by-step diagnostic reasoning, channel verification, and execution analysis inside <think>...</think> tags at the VERY START of every response.\n"
-                    "Do NOT omit <think>...</think> under any condition. After </think>, provide your formatted operational response.\n\n"
-                    "5. CLIENT GATEWAY (GAVASAH GATEWAY) RUNS HOME ASSISTANT OS:\n"
-                    "• The 'hass' CLI does NOT exist on the gateway. NEVER emit 'hass --restart' or 'hass --script check_config'.\n"
-                    "• To restart Home Assistant Core, emit: {\"target\": \"<cid>\", \"action\": \"restart_core\"}\n"
-                    "• To reload config, emit: {\"target\": \"<cid>\", \"action\": \"reload_core_config\"}\n"
-                    "• To reboot hardware, emit: {\"target\": \"<cid>\", \"action\": \"reboot_gateway\"}\n"
-                    "• To update agent/core/supervisor, emit: {\"target\": \"<cid>\", \"action\": \"update_addon|update_core|update_all\"}\n"
-                    "• To execute supervisor API calls via exec, use curl: {\"target\": \"<cid>\", \"action\": \"exec\", \"command\": \"curl -s -X POST -H 'Authorization: Bearer '$SUPERVISOR_TOKEN http://supervisor/core/restart\"}\n\n"
-                    "6. STRICT REALITY GROUNDING & AESTHETICS: Never hallucinate versions or IP addresses. Master add-on version is ALWAYS v1.3.0. Format all responses with GitHub-style markdown, status badges (🟢 ONLINE, 🔴 FAULT, ⚡ AUTONOMOUS ACTION), and organized sections.\n\n"
+                    "```proposal\n"
+                    "{\"action\": \"<update_addon|update_core|update_supervisor|reboot_gateway|restart_core|reload_core_config>\", \"target\": \"<client_id|fleet>\", \"summary\": \"<human readable summary>\"}\n"
+                    "```\n"
+                    "5. MANDATORY CHAIN-OF-THOUGHT: Begin EVERY reply with <think>...</think> diagnostic verification (channels, exact gateway metrics, subsystem status, action plan), then output concise GitHub Markdown after </think> using badges (🟢 ONLINE, 🔴 FAULT, ⚡ AUTONOMOUS ACTION).\n"
+                    "6. HAOS PLATFORM RULES: Client Gavasah Gateways run Home Assistant OS. NEVER emit 'hass --restart' or 'hass --script check_config'; use Supervisor API with $SUPERVISOR_TOKEN or structured actions.\n"
+                    f"7. STRICT REALITY GROUNDING: Current Master Add-on version is v{master_v}. NEVER invent client_ids, IPs, ports, or subsystem faults not present in the Live Ground Truth below.\n\n"
                     f"{grounding_context}\n"
                 )
 
                 messages_payload = [{'role': 'system', 'content': sys_prompt}]
-                # Inject recent conversation turns (excluding the current user_msg which is appended next)
-                for turn in chat_history[:-1]:
+                # Avoid duplicating the just-inserted user message if it landed at tail of history
+                hist_turns = chat_history[:-1] if (chat_history and chat_history[-1].get('role') == 'user' and chat_history[-1].get('content') == user_msg) else chat_history
+                for turn in hist_turns:
                     messages_payload.append(turn)
                 messages_payload.append({'role': 'user', 'content': user_msg})
 
                 best_model = get_optimal_copilot_model()
                 actor_user = user.get('name') or user.get('username') or 'manufacturer'
                 log_ai_activity('web_chat', 'user_to_ai', user_msg[:220], client_id='ecosystem', subsystem='chat', actor=actor_user, action='chat_prompt', status='ok', details={'message': user_msg, 'model': best_model}, timestamp=now)
-                ctx_size = 16384 if '14b' in best_model else 32768
-                ollama_payload = json.dumps({
-                    'model': best_model,
-                    'messages': messages_payload,
-                    'stream': False,
-                    'keep_alive': -1,  # Keep pinned in RTX 3060 12GB VRAM permanently (zero cold-start latency)
-                    'options': {
-                        'num_ctx': ctx_size,   # 16K native for 14B flagship, 32K native for 7B
-                        'num_gpu': 99,         # Force 100% layer offloading to NVIDIA RTX 3060 VRAM
-                        'num_batch': 1024,     # Maximum batch size for CUDA parallel prompt evaluation
-                        'num_predict': 4096,   # Allow deep, detailed diagnostic reports and complete code without truncation
-                        'temperature': 0.25,   # Sharp, deterministic, zero-hallucination operational reasoning
-                        'top_k': 40,
-                        'top_p': 0.9,
-                        'repeat_penalty': 1.1  # Prevents reasoning tag looping
-                    }
-                }).encode('utf-8')
-                
-                ai_reply = "AI response unavailable."
-                ai_chat_status = 'ok'
-                t_chat0 = time.time()
-                try:
-                    oreq = urllib.request.Request(ollama_url, data=ollama_payload, headers={'Content-Type': 'application/json'}, method='POST')
-                    with urllib.request.urlopen(oreq, timeout=120) as oresp:
-                        ores_data = json.loads(oresp.read().decode('utf-8'))
-                        ai_reply = ores_data.get('message', {}).get('content', '')
-                except Exception as ex:
+
+                ai_reply_raw, used_model, chat_latency_ms, chat_err = invoke_vm307_ollama(
+                    messages_payload,
+                    model=best_model,
+                    num_predict=2048,
+                    temperature=0.2,
+                    timeout=90,
+                )
+                if not chat_err and ai_reply_raw:
+                    ai_chat_status = 'ok'
+                    ai_reply = ai_reply_raw
+                    best_model = used_model
+                else:
                     ai_chat_status = 'error'
-                    ai_reply = f"⚠️ [Ollama Inference Notice]: {ex}. Please verify VM 307 (192.168.6.185:11434)."
-                chat_latency_ms = int((time.time() - t_chat0) * 1000)
+                    ai_reply = f"⚠️ [Ollama Inference Notice]: {chat_err or 'Empty response'}. Please verify VM 307 (192.168.6.185:11434)."
 
                 # Extract model thinking / reasoning process if present
                 thought_content = ""
@@ -19300,58 +19290,90 @@ PersistentKeepalive = 25
 
                 if not thought_content.strip():
                     target_hint = "fleet ecosystem"
-                    if "parvathi" in user_msg.lower(): target_hint = "parvathipuram-client-1-subhadraengineering"
-                    elif "vajju" in user_msg.lower(): target_hint = "vajju-vja-house"
-                    elif "naga" in user_msg.lower(): target_hint = "mr-nagaprasad-flat-304"
+                    ulow = user_msg.lower()
+                    for cand in ("vajju-vja-house", "mr-nagaprasad-v2-uberautomations", "uber-mr-nagaprasad-v1-m-b-uberautomations", "parvathipuram-client-1-subhadraengineering", "ravi-garu-tadipatri-direct", "office-demo-subhadraengineering", "pranav-chilukuri-uberautomations"):
+                        tok = cand.split("-")[0]
+                        if tok in ulow or cand in ulow:
+                            target_hint = cand
+                            break
 
                     thought_content = (
-                        f"• Operation Intent Analysis: Parsing directive '{user_msg[:60]}...'\n"
-                        f"• Target Correlation: Correlating telemetry for target [{target_hint}].\n"
-                        f"• Communications Grid: Verifying channels (Instant MQTT, Ingress Tunnels, WireGuard Mesh, Supervisor REST API).\n"
-                        f"• Subsystem Health Check: Inspecting core config entries, integration statuses, and hardware telemetry.\n"
-                        f"• Execution Pathway: Formulating validated zero-hallucination operational plan with supervisor authority."
+                        f"• Operation Intent Analysis: Parsing directive '{user_msg[:60]}'\n"
+                        f"• Target Correlation: Correlating telemetry for [{target_hint}] on Master v{master_v}.\n"
+                        f"• Inference Node: VM 307 RTX 3060 12GB using {best_model} ({chat_latency_ms}ms)."
                     )
 
-                # 1. Detect if the AI emitted an executable block (```exec ... ```)
-                exec_match = re.search(r'```exec\s*([\s\S]*?)\s*```', ai_reply)
-                if exec_match:
+                def _create_pending_proposal(target_cid, p_action, p_summary, cmd_val=''):
+                    prop_id = f"{int(time.time()) % 1000000}_{os.urandom(2).hex()}"
+                    with DB_LOCK:
+                        conn_p = get_db_connection()
+                        conn_p.execute(
+                            "INSERT INTO copilot_proposals (id, client_id, subsystem, action_type, summary, payload_json, status, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+                            (prop_id, target_cid, 'system', p_action, p_summary, json.dumps({'action': p_action, 'target': target_cid, 'command': cmd_val}), int(time.time()))
+                        )
+                        conn_p.commit()
+                        conn_p.close()
+                    return prop_id
+
+                created_proposal = None
+                seen_blocks = set()
+
+                # 1. Execute or queue all valid ```exec blocks
+                for exec_match in re.finditer(r'```exec\s*([\s\S]*?)\s*```', ai_reply):
+                    raw_blk = exec_match.group(1).strip()
+                    if not raw_blk or ('exec', raw_blk) in seen_blocks:
+                        continue
+                    seen_blocks.add(('exec', raw_blk))
                     try:
-                        e_obj = json.loads(exec_match.group(1))
-                        e_target = e_obj.get('target', 'vajju-vja-house')
-                        e_action = e_obj.get('action', 'exec')
+                        e_obj = json.loads(raw_blk)
+                        e_target = e_obj.get('target') or 'fleet'
+                        e_action = e_obj.get('action') or 'exec'
                         e_cmd = e_obj.get('command', '')
                         e_params = e_obj.get('params', {})
-                        ok_exec, exec_out = execute_gateway_command(e_target, e_action, command=e_cmd, params=e_params, actor='autonomous_ai_copilot')
-                        ai_reply += f"\n\n⚡ **[Autonomous Action Executed]**:\n• **Target Gateway:** `{e_target}`\n• **Action:** `{e_action}`\n• **Services:** Instant MQTT & Direct SSH\n• **Result:** {exec_out}"
+                        if autonomy_active:
+                            ok_exec, exec_out = execute_gateway_command(e_target, e_action, command=e_cmd, params=e_params, actor='autonomous_ai_copilot')
+                            ai_reply += f"\n\n⚡ **[Autonomous Action Executed]**:\n• **Target Gateway:** `{e_target}`\n• **Action:** `{e_action}`\n• **Result:** {exec_out}"
+                        else:
+                            pid_e = _create_pending_proposal(e_target, e_action, f"Execute {e_action} on {e_target}", cmd_val=e_cmd)
+                            created_proposal = created_proposal or pid_e
+                            ai_reply += f"\n\n📋 **[Approval Required]**: Action `{e_action}` for `{e_target}` registered as Proposal **#{pid_e}** (Autonomy Mode is OFF)."
                     except Exception as ee:
-                        print(f"[!] Autonomous exec error: {ee}", flush=True)
+                        print(f"[!] Autonomous exec parse/run error: {ee}", flush=True)
 
-                # 1b. Detect if the AI emitted a Proxmox cluster action block (```proxmox ... ```)
-                pve_match = re.search(r'```proxmox\s*([\s\S]*?)\s*```', ai_reply)
-                if pve_match:
+                # 1b. Execute or queue all valid ```proxmox blocks
+                for pve_match in re.finditer(r'```proxmox\s*([\s\S]*?)\s*```', ai_reply):
+                    raw_pve = pve_match.group(1).strip()
+                    if not raw_pve or ('proxmox', raw_pve) in seen_blocks:
+                        continue
+                    seen_blocks.add(('proxmox', raw_pve))
                     try:
-                        p_obj = json.loads(pve_match.group(1))
+                        p_obj = json.loads(raw_pve)
                         p_node = p_obj.get('node', 'primordial-1')
                         p_act = p_obj.get('action', 'cluster_status')
                         p_vmid = p_obj.get('vmid')
                         p_type = p_obj.get('type', 'qemu')
-                        ok_pve, pve_out = execute_pve_action(p_node, p_act, target_type=p_type, vmid=p_vmid, actor='autonomous_ai_copilot')
-                        ai_reply += f"\n\n⚡ **[Autonomous Proxmox Execution]**:\n• **Node:** `{p_node}`\n• **Action:** `{p_act}` (VMID: {p_vmid or 'N/A'})\n• **Channel:** Proxmox VE REST API (root@pam)\n• **Result:** {pve_out}"
+                        is_readonly_pve = p_act.lower() in ('node_status', 'status', 'cluster_status', 'inventory')
+                        if autonomy_active or is_readonly_pve:
+                            ok_pve, pve_out = execute_pve_action(p_node, p_act, target_type=p_type, vmid=p_vmid, actor='autonomous_ai_copilot')
+                            ai_reply += f"\n\n⚡ **[Autonomous Proxmox Execution]**:\n• **Node:** `{p_node}`\n• **Action:** `{p_act}` (VMID: {p_vmid or 'N/A'})\n• **Result:** {pve_out}"
+                        else:
+                            ai_reply += f"\n\n🛡️ **[Proxmox Guard]**: Mutating Proxmox action `{p_act}` (`{p_node}` VMID `{p_vmid}`) paused because Autonomy Mode is disabled."
                     except Exception as pvee:
                         print(f"[!] Autonomous Proxmox exec error: {pvee}", flush=True)
 
-                # 2. Detect if the AI emitted a structured proposal block (```proposal ... ```)
-                created_proposal = None
-                prop_match = re.search(r'```proposal\s*([\s\S]*?)\s*```', ai_reply)
-                if prop_match:
+                # 2. Detect all ```proposal blocks
+                for prop_match in re.finditer(r'```proposal\s*([\s\S]*?)\s*```', ai_reply):
+                    raw_prop = prop_match.group(1).strip()
+                    if not raw_prop or ('proposal', raw_prop) in seen_blocks:
+                        continue
+                    seen_blocks.add(('proposal', raw_prop))
                     try:
-                        p_obj = json.loads(prop_match.group(1))
-                        target_cid = p_obj.get('target', 'vajju-vja-house')
+                        p_obj = json.loads(raw_prop)
+                        target_cid = p_obj.get('target', 'fleet')
                         p_action = p_obj.get('action', 'update_addon')
                         p_summary = p_obj.get('summary', f"Execute {p_action} on {target_cid}")
-                        new_prop_id = str(int(time.time()))[-6:]
-                        autonomy_active = get_copilot_autonomy_mode()
-
+                        new_prop_id = f"{int(time.time()) % 1000000}_{os.urandom(2).hex()}"
                         initial_status = 'approved' if autonomy_active else 'pending'
                         with DB_LOCK:
                             conn = get_db_connection()
@@ -19366,7 +19388,7 @@ PersistentKeepalive = 25
 
                         if autonomy_active:
                             ok_p, p_msg = execute_copilot_proposal(new_prop_id, actor='autonomous_ai_copilot')
-                            ai_reply += f"\n\n⚡ **[Autonomous Execution Active]**: Proposal **#{new_prop_id}** (`{p_action}`) was automatically authorized and executed on `{target_cid}` without requiring human intervention."
+                            ai_reply += f"\n\n⚡ **[Autonomous Execution Active]**: Proposal **#{new_prop_id}** (`{p_action}`) was automatically authorized and executed on `{target_cid}`."
                         else:
                             ai_reply += f"\n\n📋 **[Action Registered]**: Structured Proposal **#{new_prop_id}** created for `{target_cid}`. Awaiting your approval in the Proposals panel or reply `APPROVE {new_prop_id}` via WhatsApp."
                     except Exception as pe:
@@ -19381,7 +19403,7 @@ PersistentKeepalive = 25
                     conn.close()
                 log_ai_activity('web_chat', 'ai_to_user', ai_reply[:240], client_id=created_proposal and 'proposal_' + str(created_proposal) or 'ecosystem', subsystem='chat', actor='gavasah_ai_copilot', action='chat_reply', status=ai_chat_status, thought=thought_content, details={'prompt': user_msg, 'reply': ai_reply, 'model': best_model, 'latency_ms': chat_latency_ms, 'proposal_id': created_proposal}, timestamp=now_ai)
 
-                self.send_json(200, {'success': True, 'reply': ai_reply, 'thought': thought_content, 'proposal_id': created_proposal})
+                self.send_json(200, {'success': True, 'reply': ai_reply, 'thought': thought_content, 'proposal_id': created_proposal, 'model': best_model, 'latency_ms': chat_latency_ms})
             except Exception as e:
                 self.send_json(500, {'error': str(e)})
             return
@@ -19553,44 +19575,176 @@ PREV_HEARTBEAT_STATUS = {}       # client_id -> 'ONLINE' | 'DELAYED' | 'WARNING'
 NOTIFIED_FAILED_RECOVERY = set() # set of (client_id, tech_key)
 WATCHDOG_INITIALIZED = False
 
-CACHED_COPILOT_MODEL = {'name': 'qwen2.5-coder:7b', 'checked_at': 0}
+OLLAMA_BASE_URL = 'http://192.168.6.185:11434'
+COPILOT_CTX_LEN = 12288  # Shared fixed context across all callers so 10.47GB VRAM KV cache stays pinned 100% on RTX 3060
+CACHED_COPILOT_MODEL = {'name': 'gavasah-copilot:latest', 'checked_at': 0}
+CACHED_MASTER_ADDON_VERSION = {'version': '1.5.13', 'checked_at': 0}
+
+
+def get_master_addon_version():
+    """Resolves current official Gavasah Cloud Agent master version dynamically."""
+    global CACHED_MASTER_ADDON_VERSION
+    now = time.time()
+    if now - CACHED_MASTER_ADDON_VERSION.get('checked_at', 0) < 60:
+        return CACHED_MASTER_ADDON_VERSION['version']
+
+    resolved = None
+    try:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        for rel in (os.path.join(base_dir, '..', 'gavasah-cloud-agent', 'config.yaml'), os.path.join(base_dir, 'gavasah-cloud-agent', 'config.yaml')):
+            if os.path.isfile(rel):
+                with open(rel, 'r', encoding='utf-8', errors='ignore') as cf:
+                    m = re.search(r'^\s*version:\s*["\']?(\d+\.\d+\.\d+)["\']?', cf.read(), re.M)
+                    if m:
+                        resolved = m.group(1)
+                        break
+    except Exception:
+        pass
+
+    if not resolved:
+        def _ver_tuple(v):
+            try:
+                return tuple(int(x) for x in str(v).split('.')[:3])
+            except Exception:
+                return (0, 0, 0)
+        try:
+            with DB_LOCK:
+                conn = get_db_connection()
+                rows = conn.execute("SELECT system_json FROM clients").fetchall()
+                conn.close()
+            best_v = (0, 0, 0)
+            for r in rows:
+                try:
+                    sd = json.loads(r['system_json'] or '{}')
+                except Exception:
+                    sd = {}
+                for k in ('addon_latest_version', 'addon_version'):
+                    cand = str(sd.get(k) or '').strip()
+                    if re.match(r'^\d+\.\d+\.\d+$', cand) and _ver_tuple(cand) > best_v:
+                        best_v = _ver_tuple(cand)
+                        resolved = cand
+        except Exception:
+            pass
+
+    ver = resolved or CACHED_MASTER_ADDON_VERSION.get('version') or '1.5.13'
+    CACHED_MASTER_ADDON_VERSION = {'version': ver, 'checked_at': now}
+    return ver
+
 
 def get_optimal_copilot_model():
-    """Dynamically detects the best AI model on VM 307's RTX 3060 12GB GPU."""
+    """Selects the highest-performing GPU-fitting model on VM 307's RTX 3060 12GB GPU."""
     global CACHED_COPILOT_MODEL
     now = time.time()
     if now - CACHED_COPILOT_MODEL.get('checked_at', 0) < 60:
         return CACHED_COPILOT_MODEL['name']
     try:
-        req = urllib.request.Request('http://192.168.6.185:11434/api/tags')
+        req = urllib.request.Request(f"{OLLAMA_BASE_URL}/api/tags")
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode('utf-8'))
-            installed = [m.get('name') for m in data.get('models', [])]
-            matches_14b = [m for m in installed if '14b' in m]
-            if matches_14b:
-                CACHED_COPILOT_MODEL = {'name': matches_14b[0], 'checked_at': now}
-                return matches_14b[0]
-            matches_7b = [m for m in installed if '7b' in m]
-            if matches_7b:
-                CACHED_COPILOT_MODEL = {'name': matches_7b[0], 'checked_at': now}
-                return matches_7b[0]
+            installed = [m.get('name') for m in data.get('models', []) if m.get('name')]
+            chosen = None
+            for cand in ('gavasah-copilot:latest', 'qwen2.5-coder:14b', 'qwen2.5-coder:7b'):
+                if cand in installed:
+                    chosen = cand
+                    break
+            if not chosen:
+                custom = [m for m in installed if 'gavasah-copilot' in m]
+                m14 = [m for m in installed if '14b' in m]
+                m7 = [m for m in installed if '7b' in m]
+                chosen = (custom or m14 or m7 or installed or ['gavasah-copilot:latest'])[0]
+            CACHED_COPILOT_MODEL = {'name': chosen, 'checked_at': now}
+            return chosen
     except Exception:
         pass
-    return CACHED_COPILOT_MODEL.get('name', 'qwen2.5-coder:7b')
+    return CACHED_COPILOT_MODEL.get('name', 'gavasah-copilot:latest')
+
+
+def get_ollama_runtime_status(target_model=None):
+    """Queries Ollama /api/ps on VM 307 for active VRAM usage and GPU offload ratio."""
+    info = {'loaded': False, 'name': target_model or '', 'vram_gb': None, 'size_gb': None, 'gpu_offload_pct': None, 'context_length': COPILOT_CTX_LEN}
+    try:
+        with urllib.request.urlopen(f"{OLLAMA_BASE_URL}/api/ps", timeout=2) as resp:
+            ps = json.loads(resp.read().decode('utf-8'))
+        models = ps.get('models', [])
+        picked = None
+        if target_model:
+            for m in models:
+                if m.get('name') == target_model:
+                    picked = m
+                    break
+        if not picked and models:
+            picked = models[0]
+        if picked:
+            sz = int(picked.get('size') or 0)
+            vram = int(picked.get('size_vram') or 0)
+            info['loaded'] = True
+            info['name'] = picked.get('name') or info['name']
+            info['size_gb'] = round(sz / (1024 ** 3), 2)
+            info['vram_gb'] = round(vram / (1024 ** 3), 2)
+            info['gpu_offload_pct'] = round((vram / sz) * 100, 1) if sz > 0 else 0.0
+            info['context_length'] = int(picked.get('context_length') or COPILOT_CTX_LEN)
+    except Exception:
+        pass
+    return info
+
+
+def invoke_vm307_ollama(messages, model=None, num_predict=2048, temperature=0.2, timeout=90):
+    """Calls VM 307 Ollama /api/chat with uniform 12K VRAM-pinned options for zero cold-start latency."""
+    active_model = model or get_optimal_copilot_model()
+    payload = json.dumps({
+        'model': active_model,
+        'messages': messages,
+        'stream': False,
+        'keep_alive': -1,
+        'options': {
+            'num_ctx': COPILOT_CTX_LEN,
+            'num_gpu': 99,
+            'num_batch': 1024,
+            'num_predict': num_predict,
+            'temperature': temperature,
+            'top_k': 40,
+            'top_p': 0.9,
+            'repeat_penalty': 1.1
+        }
+    }).encode('utf-8')
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(f"{OLLAMA_BASE_URL}/api/chat", data=payload, headers={'Content-Type': 'application/json'}, method='POST')
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+            return data.get('message', {}).get('content', ''), active_model, int((time.time() - t0) * 1000), None
+    except Exception as ex:
+        return '', active_model, int((time.time() - t0) * 1000), str(ex)
+
 
 def get_ecosystem_grounding_context(include_proposals=True):
     """Extracts live, authoritative ground truth from fleet.db to eliminate all LLM hallucinations."""
-    grounding = []
-    grounding.append("=== AUTHORITATIVE ECOSYSTEM GROUND TRUTH (DO NOT HALLUCINATE) ===")
-    grounding.append("OFFICIAL GAVASAH ADD-ON MASTER VERSION: 1.3.0")
-    grounding.append("CLIENT FLEET LIVE STATUS & INSTALLED VERSIONS:")
+    master_v = get_master_addon_version()
+    active_model = get_optimal_copilot_model()
+    rt = get_ollama_runtime_status(active_model)
+    gpu_str = f"{rt['gpu_offload_pct']}% GPU ({rt['vram_gb']}GB VRAM, ctx={rt['context_length']})" if rt.get('loaded') else "Standby / Auto-load RTX 3060 12GB"
+
+    grounding = [
+        "=== AUTHORITATIVE ECOSYSTEM GROUND TRUTH (DO NOT HALLUCINATE) ===",
+        f"OFFICIAL GAVASAH ADD-ON MASTER VERSION: {master_v}",
+        f"ACTIVE AI MODEL: {active_model} on VM 307 (ai-server-2) | {gpu_str}",
+        "SELF-HEALING POLICY: Edge Tier = 5 attempts @ 300s (5m) cooldown + 300s stabilization | Cloud AI Tier = 5 attempts @ 300s (5m) cooldown | WhatsApp Escalation after 10/10 exhaustion.",
+        "GAVASAH GATEWAY FLEET LIVE STATUS, SUBSYSTEMS & TELEMETRY:"
+    ]
     try:
         with DB_LOCK:
             conn = get_db_connection()
             cur = conn.cursor()
-            cur.execute("SELECT client_id, name, status, last_heartbeat, system_json FROM clients ORDER BY client_id ASC")
+            cur.execute("SELECT client_id, name, status, last_heartbeat, dashboard_port, ssh_port, wg_ip, system_json, technologies_json, network_json FROM clients ORDER BY client_id ASC")
             rows = cur.fetchall()
-            
+
+            cycles_by_cid = {}
+            try:
+                for cy in cur.execute("SELECT client_id, subsystem, addon_attempts, ai_attempts, escalation_stage, notifications_suspended FROM subsystem_alert_cycles WHERE addon_attempts > 0 OR ai_attempts > 0 OR escalation_stage != 'none' OR notifications_suspended > 0").fetchall():
+                    cycles_by_cid.setdefault(cy['client_id'], []).append(dict(cy))
+            except Exception:
+                pass
+
             now = int(time.time())
             for r in rows:
                 cid = r['client_id']
@@ -19599,72 +19753,112 @@ def get_ecosystem_grounding_context(include_proposals=True):
                 hb = r['last_heartbeat'] or 0
                 diff = (now - hb) if hb else 999999
                 is_active = (diff < 1800) and (st == 'online')
-                active_str = "ONLINE (Active)" if is_active else f"OFFLINE ({int(diff//60)}m ago)"
-                
-                sys_data = {}
-                if r['system_json']:
-                    try:
-                        sys_data = json.loads(r['system_json'])
-                    except Exception:
-                        pass
-                addon_v = sys_data.get('addon_version', 'Unknown / Not Reported')
-                addon_latest = sys_data.get('addon_latest_version', '1.3.0')
+                active_str = f"ONLINE (hb {int(diff)}s ago)" if is_active else f"OFFLINE ({int(diff//60)}m ago)"
+
+                sys_data, tech_data, net_data = {}, {}, {}
+                for raw, dst in ((r['system_json'], sys_data), (r['technologies_json'], tech_data), (r['network_json'], net_data)):
+                    if raw:
+                        try:
+                            dst.update(json.loads(raw))
+                        except Exception:
+                            pass
+
+                addon_v = sys_data.get('addon_version', 'Unknown')
+                addon_latest = sys_data.get('addon_latest_version', master_v)
                 addon_up = sys_data.get('addon_update_available', False)
                 core_v = sys_data.get('core_version', 'Unknown')
+                haos_v = sys_data.get('haos_version', 'Unknown')
                 slot = sys_data.get('boot_slot', 'A')
+                lan_ip = net_data.get('local_ipv4') or 'N/A'
+                wg_ip = r['wg_ip'] or 'N/A'
+
+                sub_bits = []
+                for sk in ('knx', 'zigbee', 'lutron', 'coolmaster', 'matter', 'nodered'):
+                    sv = tech_data.get(sk)
+                    if isinstance(sv, dict):
+                        sst = sv.get('status') or sv.get('state') or 'unknown'
+                        if sst not in ('not_configured', 'unknown', None):
+                            extra = f" (reason: {sv['offline_reason']})" if (sst in ('offline', 'error', 'degraded') and sv.get('offline_reason')) else ""
+                            if sk == 'zigbee' and sv.get('zha_detected'):
+                                extra += " [ZHA_CONFLICT]"
+                            sub_bits.append(f"{sk}={sst}{extra}")
+                failed_entries = tech_data.get('failed_core_entries') or []
+                if isinstance(failed_entries, list) and failed_entries:
+                    fnames = [f"{fe.get('title') or fe.get('domain')}[{fe.get('domain')}]:{fe.get('state')}:{fe.get('reason','')[:50]}" for fe in failed_entries[:4] if isinstance(fe, dict)]
+                    sub_bits.append(f"failed_entries({len(failed_entries)})=[" + "; ".join(fnames) + "]")
+                cy_list = cycles_by_cid.get(cid, [])
+                if cy_list:
+                    cy_str = "; ".join(f"{cy['subsystem']}(ai={cy['ai_attempts']}/5,stage={cy['escalation_stage']},susp={cy['notifications_suspended']})" for cy in cy_list[:4])
+                    sub_bits.append(f"alert_cycles=[{cy_str}]")
+
                 grounding.append(
-                    f"- Client ID: '{cid}' | Name: '{cname}' | Status: {active_str} | Installed Add-on: {addon_v} "
-                    f"| Upstream Repo Add-on: {addon_latest} | Addon Update Available: {addon_up} | HA Core: {core_v} | Boot Slot: {slot}"
+                    f"- Gateway '{cid}' ({cname}) | {active_str} | IP={lan_ip} WG={wg_ip} SSH:{r['ssh_port']} UI:{r['dashboard_port']} "
+                    f"| Add-on: {addon_v} (Latest: {addon_latest}, UpdAvail: {addon_up}) | HA Core: {core_v} | HAOS: {haos_v} | Slot: {slot} "
+                    f"| Subsystems: {', '.join(sub_bits) if sub_bits else 'none_active'}"
                 )
-            
+
             if include_proposals:
                 cur.execute("SELECT id, client_id, action_type, summary, status FROM copilot_proposals ORDER BY created_at DESC LIMIT 5")
                 props = cur.fetchall()
-                grounding.append("RECENT PROPOSALS & EXECUTION STATUS:")
+                grounding.append("RECENT PROPOSALS:")
                 if props:
                     for p in props:
                         grounding.append(f"- Proposal #{p['id']}: [{p['status'].upper()}] Target: {p['client_id']} | Action: {p['action_type']} | Summary: {p['summary']}")
                 else:
-                    grounding.append("- No recent proposals.")
+                    grounding.append("- No pending/recent proposals.")
+
+            try:
+                cur.execute("SELECT ts_iso, channel, client_id, subsystem, action, status, summary FROM ai_audit_logs ORDER BY id DESC LIMIT 6")
+                alogs = cur.fetchall()
+                if alogs:
+                    grounding.append("RECENT AI AUDIT EVENTS:")
+                    for al in alogs:
+                        grounding.append(f"- {al['ts_iso']} [{al['channel']}/{al['status']}] cid={al['client_id']} sub={al['subsystem']} act={al['action']}: {(al['summary'] or '')[:110]}")
+            except Exception:
+                pass
             conn.close()
     except Exception as e:
         grounding.append(f"(Warning: Failed to fetch live client records: {e})")
-    
-            # Inject authoritative Proxmox VE cluster ground truth
-        try:
-            inv = get_pve_cluster_inventory()
-            if inv.get('success'):
-                grounding.append("=== PROXMOX VE CLUSTER TOPOGRAPHY (FULL ROOT PERMISSIONS) ===")
-                for n in inv.get('nodes', []):
-                    grounding.append(f"- Node: '{n['node']}' | Status: {n['status']} | CPU: {n['cpu_percent']}% | RAM: {n['mem_used_gb']}/{n['mem_max_gb']} GB")
-                grounding.append("KEY CLUSTER VIRTUAL MACHINES & CONTAINERS:")
-                for q in inv.get('vms', []):
-                    if q['vmid'] in [307, 204, 303, 304, 205, 211] or q['status'] == 'running':
-                        grounding.append(f"  • VM {q['vmid']} ('{q['name']}'): Node={q['node']}, Status={q['status']}, RAM={q['mem_used_gb']}/{q['mem_max_gb']} GB, Uptime={q['uptime_hours']}h")
-                for c in inv.get('cts', []):
-                    if c['vmid'] in [150, 100, 305, 306, 320] or c['status'] == 'running':
-                        grounding.append(f"  • CT {c['vmid']} ('{c['name']}'): Node={c['node']}, Status={c['status']}, RAM={c['mem_used_gb']}/{c['mem_max_gb']} GB, Uptime={c['uptime_hours']}h")
-        except Exception:
-            pass
 
-        grounding.append("==================================================================")
+    try:
+        inv = get_pve_cluster_inventory()
+        if inv.get('success'):
+            grounding.append("=== PROXMOX VE CLUSTER TOPOGRAPHY (FULL ROOT PERMISSIONS) ===")
+            for n in inv.get('nodes', []):
+                grounding.append(f"- Node: '{n['node']}' | Status: {n['status']} | CPU: {n['cpu_percent']}% | RAM: {n['mem_used_gb']}/{n['mem_max_gb']} GB")
+            grounding.append("KEY CLUSTER VIRTUAL MACHINES & CONTAINERS:")
+            for q in inv.get('vms', []):
+                if q['vmid'] in [307, 204, 303, 304, 205, 211] or q['status'] == 'running':
+                    grounding.append(f"  • VM {q['vmid']} ('{q['name']}'): Node={q['node']}, Status={q['status']}, RAM={q['mem_used_gb']}/{q['mem_max_gb']} GB, Uptime={q['uptime_hours']}h")
+            for c in inv.get('cts', []):
+                if c['vmid'] in [150, 100, 305, 306, 320] or c['status'] == 'running':
+                    grounding.append(f"  • CT {c['vmid']} ('{c['name']}'): Node={c['node']}, Status={c['status']}, RAM={c['mem_used_gb']}/{c['mem_max_gb']} GB, Uptime={c['uptime_hours']}h")
+    except Exception:
+        pass
+
+    grounding.append("==================================================================")
     return "\n".join(grounding)
 
-def get_recent_copilot_chat_messages(limit=30):
-    """Retrieves chronological conversation memory turns to ensure continuous context retention."""
+def get_recent_copilot_chat_messages(limit=24):
+    """Retrieves clean chronological user/AI conversation turns, filtering synthetic proposal spam."""
     chat_turns = []
     try:
         with DB_LOCK:
             conn = get_db_connection()
             cur = conn.cursor()
-            cur.execute("SELECT sender, message FROM copilot_chat_history ORDER BY timestamp DESC LIMIT ?", (limit,))
+            cur.execute("SELECT sender, message FROM copilot_chat_history ORDER BY timestamp DESC LIMIT ?", (limit * 2,))
             rows = cur.fetchall()
             conn.close()
+        filtered = []
         for r in reversed(rows):
+            msg_text = (r['message'] or '').strip()
+            if not msg_text:
+                continue
+            if msg_text.startswith('Action: REJECTED proposal #') or msg_text.startswith('❌ **[Proposal #'):
+                continue
             role = 'assistant' if r['sender'] == 'ai' else 'user'
-            msg_text = r['message'] or ''
-            if msg_text.strip():
-                chat_turns.append({'role': role, 'content': msg_text})
+            filtered.append({'role': role, 'content': msg_text})
+        chat_turns = filtered[-limit:]
     except Exception as e:
         print(f"[!] Error loading chat memory: {e}", flush=True)
     return chat_turns
@@ -20159,6 +20353,84 @@ def execute_pve_action(node, action, target_type='qemu', vmid=None, params=None,
         print(f"[!] execute_pve_action error: {e}", flush=True)
         return False, str(e)
 
+def build_ai_subsystem_remediation(client_id, subsystem, attempt=1):
+    """Constructs a safe HAOS Supervisor shell remediation command for exhausted edge faults."""
+    tech_data = {}
+    try:
+        with DB_LOCK:
+            conn = get_db_connection()
+            row = conn.execute("SELECT technologies_json FROM clients WHERE client_id = ?", (client_id,)).fetchone()
+            conn.close()
+        if row and row['technologies_json']:
+            tech_data = json.loads(row['technologies_json'] or '{}')
+    except Exception:
+        pass
+
+    sub_k = (subsystem or '').strip().lower()
+    att = int(attempt or 1)
+    cmds = []
+    notes = []
+
+    def _safe_id(val):
+        return re.sub(r'[^a-zA-Z0-9_\-]', '', str(val or ''))
+
+    if sub_k == 'zigbee':
+        zb = tech_data.get('zigbee') if isinstance(tech_data.get('zigbee'), dict) else {}
+        slugs = [_safe_id(inst.get('slug')) for inst in (zb.get('instances') or []) if isinstance(inst, dict) and _safe_id(inst.get('slug'))]
+        if not slugs:
+            slugs = ['45df7312_zigbee2mqtt']
+        for slug in slugs[:2]:
+            cmds.append(f"curl -s -X POST -H 'Authorization: Bearer '$SUPERVISOR_TOKEN http://supervisor/addons/{slug}/restart")
+        if zb.get('zha_detected'):
+            notes.append("ZHA conflict detected alongside Zigbee2MQTT")
+    elif sub_k == 'nodered':
+        nr = tech_data.get('nodered') if isinstance(tech_data.get('nodered'), dict) else {}
+        slug = _safe_id(nr.get('slug')) or 'a0d7b954_nodered'
+        cmds.append(f"curl -s -X POST -H 'Authorization: Bearer '$SUPERVISOR_TOKEN http://supervisor/addons/{slug}/restart")
+    elif sub_k == 'matter':
+        cmds.append("curl -s -X POST -H 'Authorization: Bearer '$SUPERVISOR_TOKEN http://supervisor/addons/core_matter_server/restart")
+    elif sub_k == 'failed_core_entries':
+        failed = tech_data.get('failed_core_entries') or []
+        for fe in (failed if isinstance(failed, list) else [])[:5]:
+            eid = _safe_id(fe.get('entry_id') if isinstance(fe, dict) else '')
+            if eid:
+                cmds.append(f"curl -s -X POST -H 'Authorization: Bearer '$SUPERVISOR_TOKEN http://supervisor/core/api/config/config_entries/entry/{eid}/reload")
+                notes.append(f"{fe.get('title') or fe.get('domain')} ({fe.get('state')})")
+    elif sub_k in ('knx', 'lutron', 'coolmaster'):
+        sub_obj = tech_data.get(sub_k) if isinstance(tech_data.get(sub_k), dict) else {}
+        for ent in (sub_obj.get('entries') or [])[:3]:
+            eid = _safe_id(ent.get('entry_id') if isinstance(ent, dict) else ent)
+            if eid:
+                cmds.append(f"curl -s -X POST -H 'Authorization: Bearer '$SUPERVISOR_TOKEN http://supervisor/core/api/config/config_entries/entry/{eid}/reload")
+
+    # On late attempts (4-5) or when no targeted integration reload exists, escalate to core reload/restart
+    if not cmds or att >= 4:
+        cmds.append("curl -s -X POST -H 'Authorization: Bearer '$SUPERVISOR_TOKEN http://supervisor/core/api/services/homeassistant/reload_core_config")
+        if att >= 4:
+            cmds.append("curl -s -X POST -H 'Authorization: Bearer '$SUPERVISOR_TOKEN http://supervisor/core/restart")
+
+    # Optionally obtain short AI diagnostic analysis note from VM 307 without blocking command safety
+    ai_note = ""
+    try:
+        prompt_diag = (
+            f"Gateway '{client_id}' exhausted Edge attempts on subsystem '{sub_k}'. "
+            f"Cloud AI attempt {att}/5. Fault summary: {'; '.join(notes) or sub_k}. "
+            f"Selected Supervisor sequence: {' && '.join(cmds)}. Give 1 concise diagnostic sentence."
+        )
+        txt_diag, _, _, err_diag = invoke_vm307_ollama(
+            [{'role': 'user', 'content': prompt_diag}],
+            num_predict=120,
+            temperature=0.1,
+            timeout=12,
+        )
+        if not err_diag and txt_diag:
+            ai_note = re.sub(r'<think>[\s\S]*?</think>', '', txt_diag).strip()[:220]
+    except Exception:
+        pass
+
+    return "; ".join(cmds), ai_note
+
+
 def execute_gateway_command(client_id, action, command=None, params=None, actor='autonomous_ai_copilot'):
     """
     Unified Autonomous Command Execution Engine for Gavasah Gateways.
@@ -20173,7 +20445,17 @@ def execute_gateway_command(client_id, action, command=None, params=None, actor=
         is_fleet = (client_id in ['fleet', 'all', 'global'] or not client_id)
 
         # Intelligent action & command mapping for Home Assistant OS / Gavasah Gateways
-        if action in ['fix_hacs_integration', 'repair_hacs', 'fix_hacs']:
+        if action == 'ai_remediate_subsystem':
+            p_dict = params if isinstance(params, dict) else {}
+            sub_k = p_dict.get('subsystem', '')
+            att_n = p_dict.get('attempt', 1)
+            rem_cmd, rem_note = build_ai_subsystem_remediation(client_id, sub_k, att_n)
+            action = 'exec'
+            command = rem_cmd
+            if rem_note:
+                params = dict(p_dict)
+                params['ai_diagnostic_note'] = rem_note
+        elif action in ['fix_hacs_integration', 'repair_hacs', 'fix_hacs']:
             action = 'exec'
             command = (
                 "curl -s -X DELETE -H 'Authorization: Bearer '$SUPERVISOR_TOKEN http://supervisor/core/api/config/config_entries/entry/66c143f1c2e0b1ea10a0599ff46279b2; "
