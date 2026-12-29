@@ -8,13 +8,18 @@ and never notify dealers, integrators, or manufacturer contacts.
 """
 import concurrent.futures
 import datetime
+import io
 import json
+import math
 import os
 import re
+import socket
 import ssl
+import struct
 import threading
 import time
 import urllib.request
+import wave
 
 PANIC_CONFIG_FILE = os.environ.get("PANIC_CONFIG_FILE", "/data/panic_alert_config.json")
 PANIC_STATE_FILE = os.environ.get("PANIC_STATE_FILE", "/data/panic_alert_state.json")
@@ -42,6 +47,10 @@ DEFAULT_ROOM_NAMES = [
 _LOCK = threading.RLock()
 _DEDUP_LOCK = threading.Lock()
 _HA_SYNC_LOCK = threading.Lock()
+_AUDIO_LOOP_LOCK = threading.Lock()
+_AUDIO_LOOP_STOPS = {}       # slot_num -> threading.Event
+_BELL_WAV_CACHE = None
+AUDIO_LOOP_INTERVAL_SEC = float(os.environ.get("PANIC_AUDIO_LOOP_INTERVAL_SEC", "60.0"))
 _LAST_TRIGGER_MONO = {}      # slot -> monotonic ts (anti-double-fire guard)
 _LAST_ENTITY_STATES = {}     # entity_id -> 'on' | 'off'
 _UI_ACTION_PENDING = {}      # slot -> {'target': 'on'|'off', 'mono': float}
@@ -563,8 +572,91 @@ def discover_audible_devices(states_list=None, services_list=None):
     return devices
 
 
-def _dispatch_single_audible(eid, spoken_text, caps, device_meta=None):
-    """Plays an audible alert on one HA entity/service. Returns (ok, detail_str)."""
+def generate_calling_bell_wav():
+    """Synthesizes and caches a clear 2-note calling bell ('Ding-Dong') PCM WAV (~1.95s)."""
+    global _BELL_WAV_CACHE
+    if _BELL_WAV_CACHE is not None:
+        return _BELL_WAV_CACHE
+
+    sample_rate = 22050
+    dur_sec = 1.95
+    num_samples = int(sample_rate * dur_sec)
+    buf = io.BytesIO()
+    frames = bytearray(num_samples * 2)
+
+    for i in range(num_samples):
+        t = i / sample_rate
+        val = 0.0
+        # First note ("Ding"): E5 (659.25 Hz) starting at t=0.0
+        if t < 0.85:
+            atk = min(1.0, t / 0.008)
+            env1 = atk * math.exp(-4.5 * t)
+            val += env1 * (
+                0.70 * math.sin(2.0 * math.pi * 659.25 * t)
+                + 0.22 * math.sin(2.0 * math.pi * 1318.5 * t)
+                + 0.08 * math.sin(2.0 * math.pi * 1977.75 * t)
+            )
+        # Second note ("Dong"): C5 (523.25 Hz) starting at t=0.48s
+        if t >= 0.48:
+            t2 = t - 0.48
+            atk2 = min(1.0, t2 / 0.008)
+            env2 = atk2 * math.exp(-2.6 * t2)
+            val += env2 * (
+                0.75 * math.sin(2.0 * math.pi * 523.25 * t2)
+                + 0.20 * math.sin(2.0 * math.pi * 1046.5 * t2)
+                + 0.07 * math.sin(2.0 * math.pi * 1569.75 * t2)
+            )
+        pcm = max(-32767, min(32767, int(val * 26000)))
+        struct.pack_into("<h", frames, i * 2, pcm)
+
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(frames))
+
+    _BELL_WAV_CACHE = buf.getvalue()
+    return _BELL_WAV_CACHE
+
+
+def _get_gateway_lan_ip():
+    """Best-effort detection of the gateway's LAN IPv4 address for local media players."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("192.168.1.1", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+        finally:
+            s.close()
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_bell_wav_url(opts=None):
+    override = os.environ.get("PANIC_BELL_WAV_URL", "").strip()
+    if override:
+        return override
+    lan_ip = _get_gateway_lan_ip()
+    if lan_ip and not lan_ip.startswith("10.42."):
+        return f"http://{lan_ip}:8099/api/panic/bell.wav"
+    hub_host = str((opts or {}).get("hub_host") or "dealer.gavasah.com").strip()
+    if "gavasah.com" in hub_host:
+        return f"https://{hub_host}/api/panic/bell.wav"
+    return "https://dealer.gavasah.com/api/panic/bell.wav"
+
+
+def _interruptible_sleep(seconds, stop_ev=None):
+    if stop_ev is not None:
+        return stop_ev.wait(timeout=seconds)
+    time.sleep(seconds)
+    return False
+
+
+def _dispatch_single_audible(eid, spoken_text, caps, device_meta=None, bell_url="", stop_ev=None):
+    """Plays calling bell tone followed by spoken emergency message or alarm on one HA entity."""
     domain = eid.split(".", 1)[0].lower() if "." in eid else ""
     obj_slug = eid.split(".", 1)[1] if "." in eid else eid
 
@@ -599,8 +691,17 @@ def _dispatch_single_audible(eid, spoken_text, caps, device_meta=None):
             or "alexa" in eid.lower()
             or "echo" in eid.lower()
         )
-        # 1. Alexa Media Player path
+        # 1. Alexa Media Player path: play Alexa doorbell chime first, then announce message
         if is_alexa and caps["has_alexa_notify"]:
+            ok_bell, _ = _ha_http(
+                "core/api/services/media_player/play_media",
+                method="POST",
+                payload={"entity_id": eid, "media_content_id": "amzn_sfx_doorbell_chime_01", "media_content_type": "sound"},
+                timeout=6,
+            )
+            if ok_bell:
+                if _interruptible_sleep(2.2, stop_ev):
+                    return False, "Cancelled during calling bell"
             for atype in ("announce", "tts"):
                 ok, res = _ha_http(
                     "core/api/services/notify/alexa_media",
@@ -609,12 +710,23 @@ def _dispatch_single_audible(eid, spoken_text, caps, device_meta=None):
                     timeout=8,
                 )
                 if ok:
-                    return True, f"Alexa {atype} announcement played"
+                    return True, f"Calling bell + Alexa {atype} announcement played"
+
+        # Best-effort volume raise + calling bell tone before TTS playback
+        _ha_http("core/api/services/media_player/volume_set", method="POST", payload={"entity_id": eid, "volume_level": 0.85}, timeout=3)
+        if bell_url:
+            ok_chime, _ = _ha_http(
+                "core/api/services/media_player/play_media",
+                method="POST",
+                payload={"entity_id": eid, "media_content_id": bell_url, "media_content_type": "music"},
+                timeout=6,
+            )
+            if ok_chime:
+                if _interruptible_sleep(2.2, stop_ev):
+                    return False, "Cancelled during calling bell"
 
         # 2. Modern Home Assistant TTS (tts.speak)
         if caps["tts_speak"] and caps["tts_entities"]:
-            # Best-effort volume raise before emergency TTS
-            _ha_http("core/api/services/media_player/volume_set", method="POST", payload={"entity_id": eid, "volume_level": 0.85}, timeout=3)
             tts_eid = caps["tts_entities"][0]
             ok, res = _ha_http(
                 "core/api/services/tts/speak",
@@ -623,7 +735,7 @@ def _dispatch_single_audible(eid, spoken_text, caps, device_meta=None):
                 timeout=8,
             )
             if ok:
-                return True, f"TTS spoken via {tts_eid}"
+                return True, f"Calling bell + TTS spoken via {tts_eid}"
 
         # 3. Legacy HA TTS services (google_translate_say / cloud_say / etc.)
         preferred_says = sorted(
@@ -638,26 +750,26 @@ def _dispatch_single_audible(eid, spoken_text, caps, device_meta=None):
                 timeout=8,
             )
             if ok:
-                return True, f"TTS spoken via tts.{say_svc}"
+                return True, f"Calling bell + TTS spoken via tts.{say_svc}"
 
         # 4. Final fallback via Alexa notify even if entity name was renamed
         if caps["has_alexa_notify"]:
             ok, res = _ha_http(
                 "core/api/services/notify/alexa_media",
                 method="POST",
-                payload={"message": spoken_text, "target": [eid], "data": {"type": "tts"}},
+                payload={"message": spoken_text, "target": [eid], "data": {"type": "announce"}},
                 timeout=8,
             )
             if ok:
-                return True, "Alexa TTS played"
+                return True, "Calling bell + Alexa announcement played"
 
         return False, "No compatible TTS or Alexa service available in Home Assistant"
 
     return False, f"Unsupported audible domain: {domain}"
 
 
-def trigger_audible_notifications(slot_obj, house_name, log_fn=None):
-    """Plays audible alarms/announcements across all selected devices for the triggered room."""
+def trigger_audible_notifications(slot_obj, house_name, opts=None, stop_ev=None, log_fn=None):
+    """Plays calling bell tone + emergency message across all selected devices for the triggered room."""
     raw_sel = slot_obj.get("audio_devices") or []
     selected = []
     seen = set()
@@ -671,11 +783,9 @@ def trigger_audible_notifications(slot_obj, house_name, log_fn=None):
         return {"requested": 0, "played": 0, "results": []}
 
     room_name = slot_obj.get("room_name") or f"Room {slot_obj.get('slot')}"
-    msg_core = str(slot_obj.get("message") or "").strip() or _default_message(room_name)
-    if room_name.lower() in msg_core.lower():
-        spoken = f"Emergency alert at {house_name}. {msg_core}"
-    else:
-        spoken = f"Emergency alert for {room_name} at {house_name}. {msg_core}"
+    # Play exact text configured in "Emergency WhatsApp Message & Audible Devices" box after the calling bell
+    spoken = str(slot_obj.get("message") or "").strip() or _default_message(room_name)
+    bell_url = _resolve_bell_wav_url(opts)
 
     caps = _inspect_ha_audio_capabilities()
     discovered_map = {d["entity_id"]: d for d in discover_audible_devices(states_list=caps["states"], services_list=None)}
@@ -683,7 +793,7 @@ def trigger_audible_notifications(slot_obj, house_name, log_fn=None):
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(selected))) as pool:
         futs = {
-            pool.submit(_dispatch_single_audible, eid, spoken, caps, discovered_map.get(eid)): eid
+            pool.submit(_dispatch_single_audible, eid, spoken, caps, discovered_map.get(eid), bell_url, stop_ev): eid
             for eid in selected
         }
         for fut in concurrent.futures.as_completed(futs):
@@ -696,8 +806,71 @@ def trigger_audible_notifications(slot_obj, house_name, log_fn=None):
 
     played = sum(1 for r in results if r["ok"])
     if log_fn:
-        log_fn(f"[{'✓' if played else '!'}] [Panic Audio] Room '{room_name}': {played}/{len(selected)} audible device(s) triggered.")
+        log_fn(f"[{'✓' if played else '!'}] [Panic Audio] Room '{room_name}': calling bell + message played on {played}/{len(selected)} device(s).")
     return {"requested": len(selected), "played": played, "results": results}
+
+
+def _stop_audio_loop(slot_num):
+    with _AUDIO_LOOP_LOCK:
+        ev = _AUDIO_LOOP_STOPS.pop(int(slot_num), None)
+        if ev is not None:
+            ev.set()
+
+
+def _is_slot_active_in_ha(eid):
+    ok, st_obj = _ha_http(f"core/api/states/{eid}", timeout=4)
+    if ok and isinstance(st_obj, dict) and st_obj.get("state") is not None:
+        return str(st_obj.get("state")).lower() == "on"
+    return _LAST_ENTITY_STATES.get(eid) == "on"
+
+
+def _start_audio_repeat_loop(slot_num, opts, house_name, log_fn=None):
+    """
+    Runs immediate audible playback and repeats every AUDIO_LOOP_INTERVAL_SEC (60s)
+    measured from the start of each loop until the slot's trigger entity turns OFF.
+    Returns (first_cycle_event, first_cycle_result_box).
+    """
+    slot_num = int(slot_num)
+    _stop_audio_loop(slot_num)
+    stop_ev = threading.Event()
+    with _AUDIO_LOOP_LOCK:
+        _AUDIO_LOOP_STOPS[slot_num] = stop_ev
+
+    first_done = threading.Event()
+    first_box = {"res": {"requested": 0, "played": 0, "results": []}}
+
+    def _runner():
+        cycle = 0
+        try:
+            while not stop_ev.is_set():
+                cycle_start = time.monotonic()
+                cfg = load_panic_config()
+                cur_slot = next((x for x in cfg["slots"] if x["slot"] == slot_num), None)
+                if not cur_slot or not cur_slot.get("enabled", True) or not cur_slot.get("audio_devices"):
+                    break
+                eid = cur_slot["entity_id"]
+                if cycle > 0 and not _is_slot_active_in_ha(eid):
+                    break
+
+                res = trigger_audible_notifications(cur_slot, house_name, opts=opts, stop_ev=stop_ev, log_fn=log_fn)
+                if cycle == 0:
+                    first_box["res"] = res
+                    first_done.set()
+
+                cycle += 1
+                elapsed = time.monotonic() - cycle_start
+                wait_sec = max(0.0, AUDIO_LOOP_INTERVAL_SEC - elapsed)
+                if stop_ev.wait(timeout=wait_sec):
+                    break
+        finally:
+            if not first_done.is_set():
+                first_done.set()
+            with _AUDIO_LOOP_LOCK:
+                if _AUDIO_LOOP_STOPS.get(slot_num) is stop_ev:
+                    _AUDIO_LOOP_STOPS.pop(slot_num, None)
+
+    threading.Thread(target=_runner, daemon=True, name=f"PanicAudioLoop-{slot_num}").start()
+    return first_done, first_box
 
 
 def _silence_slot_sirens(slot_obj):
@@ -716,12 +889,11 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", default_
     cfg = load_panic_config()
     house_name, _, _ = _resolve_house_name(cfg, opts, default_house_name=default_house_name)
 
-    # Launch audible alerts on selected local speakers/sirens immediately in parallel with WAN WhatsApp
-    audio_future = None
-    audio_pool = None
+    # Launch audible loop (Cycle 1 immediately, then every 60s from cycle start until turned OFF)
+    audio_done_ev = None
+    audio_box = None
     if slot_obj.get("audio_devices"):
-        audio_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        audio_future = audio_pool.submit(trigger_audible_notifications, slot_obj, house_name, log_fn)
+        audio_done_ev, audio_box = _start_audio_repeat_loop(slot_obj["slot"], opts, house_name, log_fn=log_fn)
 
     raw_recipients = []
     seen = set()
@@ -739,15 +911,10 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", default_
     custom_message = str(slot_obj.get("message") or "").strip() or _default_message(room_name)
 
     def _collect_audio():
-        if not audio_future:
+        if not audio_done_ev:
             return {"requested": 0, "played": 0, "results": []}
-        try:
-            return audio_future.result(timeout=15)
-        except Exception as ex:
-            return {"requested": len(slot_obj.get("audio_devices") or []), "played": 0, "results": [{"error": str(ex)}]}
-        finally:
-            if audio_pool:
-                audio_pool.shutdown(wait=False)
+        audio_done_ev.wait(timeout=15)
+        return (audio_box or {}).get("res") or {"requested": len(slot_obj.get("audio_devices") or []), "played": 0, "results": []}
 
     if not raw_recipients:
         audio_res = _collect_audio()
@@ -872,6 +1039,7 @@ def _handle_panic_transition(slot_obj, new_state, opts, source="ha_state_change"
         _LAST_ENTITY_STATES[eid] = new_state
         if new_state != "on":
             if new_state == "off":
+                _stop_audio_loop(slot_num)
                 _silence_slot_sirens(slot_obj)
             return None
         if not slot_obj.get("enabled", True):
@@ -1055,6 +1223,7 @@ def reset_all_panic_slots(load_opts_fn=None, default_house_name="", log_fn=None)
             )
         with _DEDUP_LOCK:
             _LAST_ENTITY_STATES[eid] = "off"
+        _stop_audio_loop(s["slot"])
         _silence_slot_sirens(s)
     opts = load_opts_fn() if callable(load_opts_fn) else {}
     return True, {"ok": True, **get_panic_status(opts, default_house_name=default_house_name)}

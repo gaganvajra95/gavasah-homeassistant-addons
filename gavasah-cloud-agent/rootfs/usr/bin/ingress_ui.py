@@ -1244,7 +1244,7 @@ function renderPanicTab(data, pdata) {
                     oninput="editPanicSlotField(${s.slot}, 'message', this.value)"
                     onblur="flushPanicAutoSave()">${esc(s.message || '')}</textarea>
           <div class="audio-wrap">
-            <div style="font-size:11px;font-weight:700;color:var(--cyan);margin-bottom:4px;">🔊 Audible Notification Devices (Auto-Played When Triggered):</div>
+            <div style="font-size:11px;font-weight:700;color:var(--cyan);margin-bottom:4px;">🔊 Audible Notification Devices (Calling Bell + Loops Every 1 Min Until OFF):</div>
             <div id="panic-audio-chips-${s.slot}" class="audio-selected-list">${renderSlotAudioChipsHtml(s)}</div>
             <button id="panic-audio-btn-${s.slot}" type="button" class="filter-btn"
                     onclick="toggleAudioPicker(${s.slot})">${isPickerOpen ? '▲ Hide Audible Devices' : '+ Select Audible Devices'} (${selAudio.length}/${allAudio.length})</button>
@@ -1623,6 +1623,24 @@ def start_ingress_server(
                         self._send_json(200, auto_ip_api["get_status"]())
                     else:
                         self._send_json(200, {"devices": [], "last_scan_ts": 0})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                return
+
+            if path.endswith("/api/panic/bell.wav") or path == "/api/panic/bell.wav":
+                try:
+                    wav_bytes = b""
+                    if panic_api and "get_bell_wav" in panic_api:
+                        wav_bytes = panic_api["get_bell_wav"]()
+                    else:
+                        from panic_alert_manager import generate_calling_bell_wav
+                        wav_bytes = generate_calling_bell_wav()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Length", str(len(wav_bytes)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(wav_bytes)
                 except Exception as e:
                     self._send_json(500, {"error": str(e)})
                 return

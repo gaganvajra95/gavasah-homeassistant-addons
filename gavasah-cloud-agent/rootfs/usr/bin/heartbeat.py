@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.18"
+ADDON_VERSION = "1.5.19"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 300
 STABILIZATION_SEC = 300
@@ -3070,6 +3070,7 @@ def main():
             start_auto_ip_loop,
         )
         from panic_alert_manager import (
+            generate_calling_bell_wav,
             get_panic_status,
             reset_all_panic_slots,
             save_panic_settings,
@@ -3095,6 +3096,7 @@ def main():
                 "save_config": lambda payload: save_panic_settings(payload, opts=load_options(), default_house_name=_get_dealer_house_name(), log_fn=log),
                 "toggle": lambda slot_num, turn_on: set_panic_slot_state(slot_num, turn_on, load_options, default_house_name=_get_dealer_house_name(), log_fn=log),
                 "reset_all": lambda: reset_all_panic_slots(load_options, default_house_name=_get_dealer_house_name(), log_fn=log),
+                "get_bell_wav": generate_calling_bell_wav,
             },
         )
         start_auto_ip_loop(lambda: bool(_activation_state.get("activated", False)), log_fn=log, interval=60)

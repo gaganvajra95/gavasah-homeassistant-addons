@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.19] - 2026-12-30
+### Added
+- **Calling Bell Tone Before Spoken Emergency Message**: Added a synthesized dual-note Calling Bell ("Ding-Dong") audio chime (`GET /api/panic/bell.wav` on Add-on Ingress and Cloud Hub for Cast/DLNA/Sonos/Music Assistant `media_player.play_media`, and native `amzn_sfx_doorbell_chime_01` for Alexa speakers) played at the start of every alert right before speaking the text from the slot's message box.
+- **1-Minute Repeat Loop Until Trigger Turned Off**: Continuously repeats audible playback (Calling Bell + exact slot message text + configured sirens/chimes) every `60s` measured from the start of each cycle until the panic entity switches `OFF` (or `Reset All OFF` stops the loop immediately).
+
 ## [1.5.18] - 2026-12-30
 ### Added
 - **Automatic Saving (Zero Save Button Clicks Required)**: Every edit to House Name, Room Names, Emergency Messages, Audible Devices, and Emergency Mobile Numbers in the `Panic Alert System` tab auto-saves cleanly (immediately on toggle/checkbox clicks, `450ms` debounced while typing, plus on blur/toggle/tab close) without dropping input focus or closing open device lists.

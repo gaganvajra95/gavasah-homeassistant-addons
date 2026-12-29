@@ -14412,6 +14412,17 @@ class DealerPortalHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # 1b. Caddy On-Demand TLS Verification Endpoint
+        # 1b. Calling Bell Audio Chime for LAN/Cloud HA Media Players
+        elif parsed.path == '/api/panic/bell.wav':
+            wav_bytes = generate_panic_bell_wav()
+            self.send_response(200)
+            self.send_header('Content-Type', 'audio/wav')
+            self.send_header('Content-Length', str(len(wav_bytes)))
+            self.send_header('Cache-Control', 'public, max-age=3600')
+            self.end_headers()
+            self.wfile.write(wav_bytes)
+            return
+
         elif parsed.path == '/api/qr':
             from urllib.parse import quote
             qs = parse_qs(parsed.query)
@@ -19642,7 +19653,7 @@ WATCHDOG_INITIALIZED = False
 OLLAMA_BASE_URL = 'http://192.168.6.185:11434'
 COPILOT_CTX_LEN = 12288  # Shared fixed context across all callers so 10.47GB VRAM KV cache stays pinned 100% on RTX 3060
 CACHED_COPILOT_MODEL = {'name': 'gavasah-copilot:latest', 'checked_at': 0}
-CACHED_MASTER_ADDON_VERSION = {'version': '1.5.18', 'checked_at': 0}
+CACHED_MASTER_ADDON_VERSION = {'version': '1.5.19', 'checked_at': 0}
 
 
 def get_master_addon_version():
@@ -19690,7 +19701,7 @@ def get_master_addon_version():
         except Exception:
             pass
 
-    ver = resolved or CACHED_MASTER_ADDON_VERSION.get('version') or '1.5.18'
+    ver = resolved or CACHED_MASTER_ADDON_VERSION.get('version') or '1.5.19'
     CACHED_MASTER_ADDON_VERSION = {'version': ver, 'checked_at': now}
     return ver
 
@@ -21077,6 +21088,49 @@ def send_whatsapp_alert_to_contacts(client_id, message, alert_key='general', sup
             except Exception as ex:
                 print(f"[!] WhatsApp dispatch to {clean_phone} error: {ex}", flush=True)
     return sent_count
+
+
+_PANIC_BELL_WAV_CACHE = None
+
+
+def generate_panic_bell_wav():
+    """Synthesizes and caches a 2-note Calling Bell ('Ding-Dong') PCM WAV for HA speakers."""
+    global _PANIC_BELL_WAV_CACHE
+    if _PANIC_BELL_WAV_CACHE is not None:
+        return _PANIC_BELL_WAV_CACHE
+    import math, wave
+    sample_rate = 22050
+    dur_sec = 1.95
+    num_samples = int(sample_rate * dur_sec)
+    frames = bytearray(num_samples * 2)
+    for i in range(num_samples):
+        t = i / sample_rate
+        val = 0.0
+        if t < 0.85:
+            atk = min(1.0, t / 0.008)
+            val += atk * math.exp(-4.5 * t) * (
+                0.70 * math.sin(2.0 * math.pi * 659.25 * t)
+                + 0.22 * math.sin(2.0 * math.pi * 1318.5 * t)
+                + 0.08 * math.sin(2.0 * math.pi * 1977.75 * t)
+            )
+        if t >= 0.48:
+            t2 = t - 0.48
+            atk2 = min(1.0, t2 / 0.008)
+            val += atk2 * math.exp(-2.6 * t2) * (
+                0.75 * math.sin(2.0 * math.pi * 523.25 * t2)
+                + 0.20 * math.sin(2.0 * math.pi * 1046.5 * t2)
+                + 0.07 * math.sin(2.0 * math.pi * 1569.75 * t2)
+            )
+        pcm = max(-32767, min(32767, int(val * 26000)))
+        struct.pack_into('<h', frames, i * 2, pcm)
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(frames))
+    _PANIC_BELL_WAV_CACHE = buf.getvalue()
+    return _PANIC_BELL_WAV_CACHE
 
 
 def send_private_panic_whatsapp(
