@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.19"
+ADDON_VERSION = "1.5.20"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 300
 STABILIZATION_SEC = 300

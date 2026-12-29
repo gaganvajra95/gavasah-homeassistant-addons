@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.20] - 2026-12-30
+### Changed
+- Reduced audible panic notification repeat loop interval (`AUDIO_LOOP_INTERVAL_SEC`) from `60s` to `30s` between loop starts until the trigger switches OFF.
+
 ## [1.5.19] - 2026-12-30
 ### Added
 - **Calling Bell Tone Before Spoken Emergency Message**: Added a synthesized dual-note Calling Bell ("Ding-Dong") audio chime (`GET /api/panic/bell.wav` on Add-on Ingress and Cloud Hub for Cast/DLNA/Sonos/Music Assistant `media_player.play_media`, and native `amzn_sfx_doorbell_chime_01` for Alexa speakers) played at the start of every alert right before speaking the text from the slot's message box.

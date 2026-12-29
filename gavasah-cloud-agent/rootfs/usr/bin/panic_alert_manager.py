@@ -50,7 +50,7 @@ _HA_SYNC_LOCK = threading.Lock()
 _AUDIO_LOOP_LOCK = threading.Lock()
 _AUDIO_LOOP_STOPS = {}       # slot_num -> threading.Event
 _BELL_WAV_CACHE = None
-AUDIO_LOOP_INTERVAL_SEC = float(os.environ.get("PANIC_AUDIO_LOOP_INTERVAL_SEC", "60.0"))
+AUDIO_LOOP_INTERVAL_SEC = float(os.environ.get("PANIC_AUDIO_LOOP_INTERVAL_SEC", "30.0"))
 _LAST_TRIGGER_MONO = {}      # slot -> monotonic ts (anti-double-fire guard)
 _LAST_ENTITY_STATES = {}     # entity_id -> 'on' | 'off'
 _UI_ACTION_PENDING = {}      # slot -> {'target': 'on'|'off', 'mono': float}
@@ -826,7 +826,7 @@ def _is_slot_active_in_ha(eid):
 
 def _start_audio_repeat_loop(slot_num, opts, house_name, log_fn=None):
     """
-    Runs immediate audible playback and repeats every AUDIO_LOOP_INTERVAL_SEC (60s)
+    Runs immediate audible playback and repeats every AUDIO_LOOP_INTERVAL_SEC (30s)
     measured from the start of each loop until the slot's trigger entity turns OFF.
     Returns (first_cycle_event, first_cycle_result_box).
     """

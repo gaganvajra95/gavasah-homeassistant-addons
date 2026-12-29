@@ -1244,7 +1244,7 @@ function renderPanicTab(data, pdata) {
                     oninput="editPanicSlotField(${s.slot}, 'message', this.value)"
                     onblur="flushPanicAutoSave()">${esc(s.message || '')}</textarea>
           <div class="audio-wrap">
-            <div style="font-size:11px;font-weight:700;color:var(--cyan);margin-bottom:4px;">🔊 Audible Notification Devices (Calling Bell + Loops Every 1 Min Until OFF):</div>
+            <div style="font-size:11px;font-weight:700;color:var(--cyan);margin-bottom:4px;">🔊 Audible Notification Devices (Calling Bell + Loops Every 30 Sec Until OFF):</div>
             <div id="panic-audio-chips-${s.slot}" class="audio-selected-list">${renderSlotAudioChipsHtml(s)}</div>
             <button id="panic-audio-btn-${s.slot}" type="button" class="filter-btn"
                     onclick="toggleAudioPicker(${s.slot})">${isPickerOpen ? '▲ Hide Audible Devices' : '+ Select Audible Devices'} (${selAudio.length}/${allAudio.length})</button>
