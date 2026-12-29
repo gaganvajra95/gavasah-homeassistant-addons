@@ -42,7 +42,7 @@ def get_public_key():
             log(f"Notice: Could not read {SSH_PUBKEY_PATH}: {e}")
     return ""
 
-ADDON_VERSION = "1.5.14"
+ADDON_VERSION = "1.5.15"
 MAX_HEALING_ATTEMPTS = 5
 HEALING_COOLDOWN_SEC = 300
 STABILIZATION_SEC = 300
@@ -326,6 +326,7 @@ def verify_device_activation(opts):
                         "cid": hw["cid"],
                         "hardware_fingerprint": hw["fingerprint"],
                         "client_id": cid,
+                        "client_name": str(d.get("name") or "").strip(),
                         "dealer_name": d.get("dealer_name", ""),
                         "serial_number": d.get("serial_number", "")
                     }
@@ -3075,6 +3076,9 @@ def main():
             set_panic_slot_state,
             start_panic_loop,
         )
+        def _get_dealer_house_name():
+            return str(_activation_state.get("client_name") or "").strip()
+
         start_ingress_server(
             lambda: build_sidebar_monitor_state(load_options()),
             lambda k, m: set_local_unmonitored_toggle(k, m, load_options()),
@@ -3087,14 +3091,14 @@ def main():
                 "scan": lambda: auto_find_ip_using_mac_add(trigger="manual", log_fn=log),
             },
             panic_api={
-                "get_status": lambda: get_panic_status(load_options()),
-                "save_config": lambda payload: save_panic_settings(payload, log_fn=log),
-                "toggle": lambda slot_num, turn_on: set_panic_slot_state(slot_num, turn_on, load_options, log_fn=log),
-                "reset_all": lambda: reset_all_panic_slots(load_options, log_fn=log),
+                "get_status": lambda: get_panic_status(load_options(), default_house_name=_get_dealer_house_name()),
+                "save_config": lambda payload: save_panic_settings(payload, opts=load_options(), default_house_name=_get_dealer_house_name(), log_fn=log),
+                "toggle": lambda slot_num, turn_on: set_panic_slot_state(slot_num, turn_on, load_options, default_house_name=_get_dealer_house_name(), log_fn=log),
+                "reset_all": lambda: reset_all_panic_slots(load_options, default_house_name=_get_dealer_house_name(), log_fn=log),
             },
         )
         start_auto_ip_loop(lambda: bool(_activation_state.get("activated", False)), log_fn=log, interval=60)
-        start_panic_loop(lambda: bool(_activation_state.get("activated", False)), load_options, log_fn=log)
+        start_panic_loop(lambda: bool(_activation_state.get("activated", False)), load_options, default_house_fn=_get_dealer_house_name, log_fn=log)
     except Exception as e:
         log(f"[!] Could not start Ingress UI / Auto IP Engine: {e}")
 
@@ -3147,6 +3151,10 @@ def main():
                 _local_toggle_dirty = False
                 log(f"Heartbeat OK | Slot: {slot}{recovery} | IP: {payload['network']['local_ipv4']} | KNX: {payload['knx_status'].get('reachable')}")
                 if isinstance(hub_resp, dict):
+                    cname = str(hub_resp.get("client_name") or "").strip()
+                    if cname and cname != _activation_state.get("client_name"):
+                        _activation_state["client_name"] = cname
+                        _save_activation_state(_activation_state)
                     if hub_resp.get("activated") is False:
                         _activation_state.update({"activated": False, "status": hub_resp.get("activation_status", "deactivated"), "message": "Activate the device first"})
                         _save_activation_state(_activation_state)

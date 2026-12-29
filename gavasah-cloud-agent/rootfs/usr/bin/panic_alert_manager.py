@@ -76,12 +76,25 @@ def normalize_phone(raw_val):
     return digits
 
 
+_LEGACY_DEFAULT_RE = re.compile(r"^URGENT PANIC ALERT \((.+)\): Emergency triggered\. Immediate assistance required!$")
+
+
 def _default_message(room_name):
-    return f"URGENT PANIC ALERT ({room_name}): Emergency triggered. Immediate assistance required!"
+    return f"Emergency help is needed in the {room_name} right now! Please check in or call immediately."
+
+
+def _resolve_house_name(cfg, opts=None, default_house_name=""):
+    dealer_def = str(default_house_name or "").strip()
+    custom = str((cfg or {}).get("house_name") or "").strip()
+    if custom and (not dealer_def or custom != dealer_def):
+        return custom, dealer_def, True
+    effective = custom or dealer_def or str((opts or {}).get("client_id") or "").strip() or "My Home"
+    return effective, dealer_def, False
 
 
 def _default_config():
     return {
+        "house_name": "",
         "slots": [
             {
                 "slot": i,
@@ -116,7 +129,11 @@ def load_panic_config():
             dflt = base["slots"][i - 1]
             cur = raw_slots.get(i, {})
             rname = str(cur.get("room_name") or dflt["room_name"]).strip()[:60] or dflt["room_name"]
-            msg = str(cur.get("message") or "").strip()[:400] or _default_message(rname)
+            raw_msg = str(cur.get("message") or "").strip()[:400]
+            if not raw_msg or _LEGACY_DEFAULT_RE.match(raw_msg):
+                msg = _default_message(rname)
+            else:
+                msg = raw_msg
             eid = str(cur.get("entity_id") or dflt["entity_id"]).strip()
             merged_slots.append({
                 "slot": i,
@@ -139,7 +156,11 @@ def load_panic_config():
                 "enabled": bool(cur.get("enabled", True)),
             })
 
-        cfg = {"slots": merged_slots, "contacts": merged_contacts}
+        cfg = {
+            "house_name": str(raw.get("house_name") or "").strip()[:80],
+            "slots": merged_slots,
+            "contacts": merged_contacts,
+        }
         if not os.path.exists(PANIC_CONFIG_FILE):
             try:
                 _save_json_atomic(PANIC_CONFIG_FILE, cfg)
@@ -328,13 +349,14 @@ def _get_live_entity_map():
     return {s.get("entity_id"): s for s in states if isinstance(s, dict) and s.get("entity_id")}
 
 
-def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", log_fn=None):
+def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", default_house_name="", log_fn=None):
     """
     Dispatches an emergency WhatsApp alert ONLY to the gateway's 10 emergency
     mobile number slots via Hub /api/panic_alert. Dealers, integrators, and
     manufacturer numbers are strictly excluded.
     """
     cfg = load_panic_config()
+    house_name, _, _ = _resolve_house_name(cfg, opts, default_house_name=default_house_name)
     raw_recipients = []
     seen = set()
     for c in cfg["contacts"]:
@@ -354,6 +376,7 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", log_fn=N
         rec = {
             "ts": now_ts,
             "slot": slot_num,
+            "house_name": house_name,
             "room_name": room_name,
             "message": custom_message,
             "entity_id": slot_obj.get("entity_id", ""),
@@ -361,11 +384,11 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", log_fn=N
             "recipients_count": 0,
             "sent_count": 0,
             "status": "no_contacts",
-            "detail": "Panic triggered, but no emergency mobile numbers are configured in the 10 contact slots.",
+            "detail": "Panic triggered, but no emergency mobile numbers are saved yet in the 10 contact slots.",
         }
         _record_panic_event(rec)
         if log_fn:
-            log_fn(f"[!] [Panic Alert] Slot {slot_num} '{room_name}' triggered, but 0 emergency mobile numbers configured.")
+            log_fn(f"[!] [Panic Alert] {house_name} / Slot {slot_num} '{room_name}' triggered, but 0 emergency mobile numbers configured.")
         return rec
 
     client_id = str((opts or {}).get("client_id") or "").strip()
@@ -376,6 +399,7 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", log_fn=N
         "client_id": client_id,
         "auth_key": auth_key,
         "slot": slot_num,
+        "house_name": house_name,
         "room_name": room_name,
         "message": custom_message,
         "entity_id": slot_obj.get("entity_id", ""),
@@ -417,6 +441,7 @@ def dispatch_panic_whatsapp(opts, slot_obj, trigger_source="ha_toggle", log_fn=N
     rec = {
         "ts": now_ts,
         "slot": slot_num,
+        "house_name": house_name,
         "room_name": room_name,
         "message": custom_message,
         "entity_id": slot_obj.get("entity_id", ""),
@@ -444,7 +469,7 @@ def _record_panic_event(rec):
     save_panic_state(st)
 
 
-def _handle_panic_transition(slot_obj, new_state, opts, source="ha_state_change", log_fn=None):
+def _handle_panic_transition(slot_obj, new_state, opts, source="ha_state_change", default_house_name="", log_fn=None):
     slot_num = int(slot_obj["slot"])
     eid = slot_obj["entity_id"]
     with _DEDUP_LOCK:
@@ -461,14 +486,15 @@ def _handle_panic_transition(slot_obj, new_state, opts, source="ha_state_change"
             return None
         _LAST_TRIGGER_MONO[slot_num] = now_m
 
-    return dispatch_panic_whatsapp(opts, slot_obj, trigger_source=source, log_fn=log_fn)
+    return dispatch_panic_whatsapp(opts, slot_obj, trigger_source=source, default_house_name=default_house_name, log_fn=log_fn)
 
 
-def get_panic_status(opts=None):
+def get_panic_status(opts=None, default_house_name=""):
     cfg = load_panic_config()
     st = load_panic_state()
     live_map = _get_live_entity_map()
     slot_meta = st.get("slot_meta") or {}
+    house_name, dealer_house_name, house_overridden = _resolve_house_name(cfg, opts, default_house_name=default_house_name)
 
     enriched_slots = []
     active_count = 0
@@ -490,6 +516,9 @@ def get_panic_status(opts=None):
 
     configured_contacts = sum(1 for c in cfg["contacts"] if c.get("enabled", True) and len(normalize_phone(c.get("phone"))) >= 10)
     return {
+        "house_name": house_name,
+        "dealer_house_name": dealer_house_name,
+        "house_name_overridden": house_overridden,
         "slots": enriched_slots,
         "contacts": cfg["contacts"],
         "history": st.get("history", []),
@@ -499,8 +528,16 @@ def get_panic_status(opts=None):
     }
 
 
-def save_panic_settings(payload, log_fn=None):
+def save_panic_settings(payload, opts=None, default_house_name="", log_fn=None):
     cfg = load_panic_config()
+
+    if "house_name" in payload:
+        in_house = str(payload.get("house_name") or "").strip()[:80]
+        dealer_def = str(default_house_name or "").strip()
+        if not in_house or (dealer_def and in_house == dealer_def):
+            cfg["house_name"] = ""
+        else:
+            cfg["house_name"] = in_house
 
     in_slots = payload.get("slots")
     if isinstance(in_slots, list):
@@ -535,10 +572,10 @@ def save_panic_settings(payload, log_fn=None):
         ensure_ha_panic_entities(log_fn=log_fn)
     except Exception:
         pass
-    return True, {"ok": True, **get_panic_status()}
+    return True, {"ok": True, **get_panic_status(opts=opts, default_house_name=default_house_name)}
 
 
-def set_panic_slot_state(slot_num, turn_on, load_opts_fn=None, log_fn=None):
+def set_panic_slot_state(slot_num, turn_on, load_opts_fn=None, default_house_name="", log_fn=None):
     slot_num = int(slot_num)
     if slot_num < 1 or slot_num > NUM_SLOTS:
         return False, {"error": f"Invalid panic slot {slot_num}"}
@@ -568,12 +605,19 @@ def set_panic_slot_state(slot_num, turn_on, load_opts_fn=None, log_fn=None):
         )
 
     opts = load_opts_fn() if callable(load_opts_fn) else {}
-    rec = _handle_panic_transition(slot_obj, "on" if turn_on else "off", opts, source="addon_ui", log_fn=log_fn)
-    status = get_panic_status(opts)
+    rec = _handle_panic_transition(
+        slot_obj,
+        "on" if turn_on else "off",
+        opts,
+        source="addon_ui",
+        default_house_name=default_house_name,
+        log_fn=log_fn,
+    )
+    status = get_panic_status(opts, default_house_name=default_house_name)
     return True, {"ok": True, "triggered": rec, **status}
 
 
-def reset_all_panic_slots(load_opts_fn=None, log_fn=None):
+def reset_all_panic_slots(load_opts_fn=None, default_house_name="", log_fn=None):
     cfg = load_panic_config()
     for s in cfg["slots"]:
         eid = s["entity_id"]
@@ -596,10 +640,10 @@ def reset_all_panic_slots(load_opts_fn=None, log_fn=None):
         with _DEDUP_LOCK:
             _LAST_ENTITY_STATES[eid] = "off"
     opts = load_opts_fn() if callable(load_opts_fn) else {}
-    return True, {"ok": True, **get_panic_status(opts)}
+    return True, {"ok": True, **get_panic_status(opts, default_house_name=default_house_name)}
 
 
-def start_panic_loop(is_activated_fn, load_opts_fn, log_fn=None):
+def start_panic_loop(is_activated_fn, load_opts_fn, default_house_fn=None, log_fn=None):
     """
     Starts real-time HA WebSocket state_changed subscription + 2s REST fallback poller
     so any panic toggle switched ON in Home Assistant fires WhatsApp alerts within <1s.
@@ -637,7 +681,8 @@ def start_panic_loop(is_activated_fn, load_opts_fn, log_fn=None):
                         if cur in ("on", "off"):
                             prev = _LAST_ENTITY_STATES.get(eid)
                             if prev != cur:
-                                _handle_panic_transition(s, cur, opts, source="ha_poll", log_fn=log_fn)
+                                d_house = default_house_fn() if callable(default_house_fn) else ""
+                                _handle_panic_transition(s, cur, opts, source="ha_poll", default_house_name=d_house, log_fn=log_fn)
                     tick += 1
                     if tick % 30 == 0:
                         ensure_ha_panic_entities(log_fn=log_fn)
@@ -685,7 +730,8 @@ def start_panic_loop(is_activated_fn, load_opts_fn, log_fn=None):
                         os_st = str(((ev.get("old_state") or {}).get("state")) or "").lower()
                         if ns in ("on", "off") and ns != os_st:
                             opts = load_opts_fn() if callable(load_opts_fn) else {}
-                            _handle_panic_transition(slot_obj, ns, opts, source="ha_dashboard", log_fn=log_fn)
+                            d_house = default_house_fn() if callable(default_house_fn) else ""
+                            _handle_panic_transition(slot_obj, ns, opts, source="ha_dashboard", default_house_name=d_house, log_fn=log_fn)
                 finally:
                     try:
                         ws.close()

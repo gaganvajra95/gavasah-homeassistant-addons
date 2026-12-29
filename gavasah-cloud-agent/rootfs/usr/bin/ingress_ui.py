@@ -720,6 +720,8 @@ function syncPanicDraftFromServer(pdata, forceReset) {
   if (!pdata) return;
   if (forceReset || !panicDraft || !panicDirty) {
     panicDraft = {
+      house_name: pdata.house_name || pdata.dealer_house_name || '',
+      dealer_house_name: pdata.dealer_house_name || '',
       slots: (pdata.slots || []).map(s => ({
         slot: s.slot,
         room_name: s.room_name || ('Slot ' + s.slot),
@@ -743,6 +745,33 @@ function updatePanicDirtyBadge() {
   if (el) el.style.display = panicDirty ? 'flex' : 'none';
 }
 
+function updatePanicPreviewBox() {
+  const prev = document.getElementById('panicMsgPreview');
+  if (!prev || !panicDraft) return;
+  const hn = (panicDraft.house_name || '').trim() || panicDraft.dealer_house_name || 'Your Home';
+  const s1 = (panicDraft.slots && panicDraft.slots[0]) || {room_name: 'Master Bedroom', message: 'Emergency help is needed in the Master Bedroom right now!'};
+  prev.textContent = `🚨 EMERGENCY ALERT — ${hn}\n\n${s1.message}\n\n📍 Area: ${s1.room_name}\n🕒 Time: 01:45 AM, 30 Dec\n\nPlease call or check on the home right away.`;
+}
+
+function editPanicHouseName(val) {
+  if (!panicDraft) return;
+  panicDraft.house_name = val;
+  panicDirty = true;
+  updatePanicDirtyBadge();
+  updatePanicPreviewBox();
+}
+
+function restoreDealerHouseName() {
+  if (!panicDraft) return;
+  const defName = (latestPanicData && latestPanicData.dealer_house_name) || panicDraft.dealer_house_name || '';
+  panicDraft.house_name = defName;
+  const inp = document.getElementById('panicHouseNameInput');
+  if (inp) inp.value = defName;
+  panicDirty = true;
+  updatePanicDirtyBadge();
+  updatePanicPreviewBox();
+}
+
 function editPanicSlotField(slotNum, field, val) {
   if (!panicDraft) return;
   const item = panicDraft.slots.find(s => Number(s.slot) === Number(slotNum));
@@ -750,6 +779,7 @@ function editPanicSlotField(slotNum, field, val) {
     item[field] = val;
     panicDirty = true;
     updatePanicDirtyBadge();
+    if (Number(slotNum) === 1) updatePanicPreviewBox();
   }
 }
 
@@ -790,7 +820,7 @@ async function savePanicSettings() {
     const r = await fetch('api/panic/save_config', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({slots: panicDraft.slots, contacts: panicDraft.contacts}),
+      body: JSON.stringify({house_name: panicDraft.house_name || '', slots: panicDraft.slots, contacts: panicDraft.contacts}),
     });
     const res = await r.json();
     if (res.ok) {
@@ -973,6 +1003,36 @@ function renderPanicTab(data, pdata) {
       <div class="stat-card"><div class="stat-label">Active Triggered</div><div class="stat-val" id="panicStatActive" style="color:${activeCount > 0 ? 'var(--red)' : 'var(--green)'};">${activeCount}</div></div>
       <div class="stat-card"><div class="stat-label">Configured Numbers</div><div class="stat-val" style="color:var(--green);">${configuredContacts} / 10</div></div>
       <div class="stat-card"><div class="stat-label">Recipient Policy</div><div class="stat-val" style="font-size:15px;padding-top:6px;color:var(--cyan);">Private Emergency Only</div></div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">
+        <span>House Name (Included in WhatsApp Alerts)</span>
+        <span class="badge ${p.house_name_overridden ? 'warn' : 'ok'}" style="text-transform:none;">
+          ${p.house_name_overridden ? 'Custom Name Set' : 'Synced from Dealer Dashboard'}
+        </span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+        <input id="panicHouseNameInput" class="panic-input" style="flex:1;min-width:240px;" type="text" maxlength="80"
+               value="${esc(panicDraft.house_name || '')}"
+               placeholder="${esc(p.dealer_house_name ? ('Default: ' + p.dealer_house_name) : 'Enter House / Residence Name')}"
+               oninput="editPanicHouseName(this.value)" />
+        ${p.dealer_house_name ? `<button type="button" class="btn btn-ghost" onclick="restoreDealerHouseName()">↺ Use Dealer Default (${esc(p.dealer_house_name)})</button>` : ''}
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-top:8px;">
+        Defaults to the site name registered in the Dealer Dashboard${p.dealer_house_name ? (' (<b>' + esc(p.dealer_house_name) + '</b>)') : ''} unless customized here.
+      </div>
+      <div style="margin-top:12px;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 14px;">
+        <div style="font-size:11px;color:var(--cyan);font-weight:700;text-transform:uppercase;margin-bottom:6px;">Sample WhatsApp Message Preview</div>
+        <pre id="panicMsgPreview" style="margin:0;font-family:inherit;font-size:12.5px;white-space:pre-wrap;line-height:1.45;color:var(--text);">🚨 EMERGENCY ALERT — ${esc((panicDraft.house_name || '').trim() || p.dealer_house_name || 'Your Home')}
+
+${esc(((draftSlots[0] || {}).message) || 'Emergency help is needed in the Master Bedroom right now! Please check in or call immediately.')}
+
+📍 Area: ${esc(((draftSlots[0] || {}).room_name) || 'Master Bedroom')}
+🕒 Time: 01:45 AM, 30 Dec
+
+Please call or check on the home right away.</pre>
+      </div>
     </div>
 
     <div class="section">

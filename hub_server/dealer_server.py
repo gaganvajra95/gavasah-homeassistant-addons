@@ -17827,6 +17827,7 @@ PersistentKeepalive = 25
 
             slot_num = int(body.get('slot') or 0)
             room_name = str(body.get('room_name') or f'Slot {slot_num}').strip()[:80]
+            house_name = str(body.get('house_name') or '').strip()[:80]
             custom_message = str(body.get('message') or '').strip()[:500]
             triggered_at = int(body.get('triggered_at') or time.time())
 
@@ -17836,6 +17837,7 @@ PersistentKeepalive = 25
                 room_name=room_name,
                 custom_message=custom_message,
                 raw_recipients=raw_recipients,
+                house_name=house_name,
                 trigger_source=str(body.get('trigger_source') or 'gateway').strip()[:32],
                 triggered_at=triggered_at,
             )
@@ -18186,6 +18188,7 @@ PersistentKeepalive = 25
             resp_payload = {
                 'ok': True,
                 'server_time': now,
+                'client_name': client.get('name', ''),
                 'remote_enabled': bool(client.get('remote_enabled', 1)),
                 'unmonitored_integrations': unmon_list,
                 'activated': is_activated,
@@ -19639,7 +19642,7 @@ WATCHDOG_INITIALIZED = False
 OLLAMA_BASE_URL = 'http://192.168.6.185:11434'
 COPILOT_CTX_LEN = 12288  # Shared fixed context across all callers so 10.47GB VRAM KV cache stays pinned 100% on RTX 3060
 CACHED_COPILOT_MODEL = {'name': 'gavasah-copilot:latest', 'checked_at': 0}
-CACHED_MASTER_ADDON_VERSION = {'version': '1.5.14', 'checked_at': 0}
+CACHED_MASTER_ADDON_VERSION = {'version': '1.5.15', 'checked_at': 0}
 
 
 def get_master_addon_version():
@@ -19687,7 +19690,7 @@ def get_master_addon_version():
         except Exception:
             pass
 
-    ver = resolved or CACHED_MASTER_ADDON_VERSION.get('version') or '1.5.14'
+    ver = resolved or CACHED_MASTER_ADDON_VERSION.get('version') or '1.5.15'
     CACHED_MASTER_ADDON_VERSION = {'version': ver, 'checked_at': now}
     return ver
 
@@ -21082,16 +21085,17 @@ def send_private_panic_whatsapp(
     room_name: str,
     custom_message: str,
     raw_recipients: list,
+    house_name: str = '',
     trigger_source: str = 'gateway',
     triggered_at: int = 0,
 ):
     """
-    Dispatches an emergency panic WhatsApp broadcast ONLY to the caller-supplied
-    emergency mobile numbers (max 10 slots).
+    Dispatches a homeowner-friendly emergency panic WhatsApp broadcast ONLY
+    to the caller-supplied emergency mobile numbers (max 10 slots).
     Strictly NEVER notifies dealers, integrators, or manufacturer contacts.
     """
     client_id = client.get('client_id', '')
-    client_name = str(client.get('name') or client_id or 'Gavasah Gateway').strip()
+    display_house = str(house_name or client.get('name') or client_id or 'Home').strip()
     clean_phones = []
     seen = set()
     for p in (raw_recipients or [])[:10]:
@@ -21109,21 +21113,21 @@ def send_private_panic_whatsapp(
             'total_recipients': 0,
             'slot': slot_num,
             'room_name': room_name,
+            'house_name': display_house,
             'isolated_emergency_only': True,
             'error': 'No valid 10+ digit emergency mobile numbers supplied',
         }
 
     ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     ts_val = int(triggered_at or time.time())
-    dt_str = datetime.datetime.fromtimestamp(ts_val, tz=ist_tz).strftime('%Y-%m-%d %H:%M:%S IST')
-    msg_core = str(custom_message or '').strip() or f"URGENT PANIC ALERT ({room_name}): Emergency triggered. Immediate assistance required!"
+    dt_str = datetime.datetime.fromtimestamp(ts_val, tz=ist_tz).strftime('%I:%M %p, %d %b')
+    msg_core = str(custom_message or '').strip() or f"Emergency help is needed in the {room_name} right now! Please check in or call immediately."
     full_msg = (
-        f"🚨 *PANIC EMERGENCY ALERT*\n\n"
+        f"🚨 *EMERGENCY ALERT — {display_house}*\n\n"
         f"{msg_core}\n\n"
-        f"🏠 *Gateway:* {client_name}\n"
-        f"📍 *Entity / Slot:* {room_name} (Slot #{slot_num})\n"
-        f"⏱️ *Time:* {dt_str}\n\n"
-        f"_Sent exclusively to this gateway's configured emergency contacts._"
+        f"📍 *Area:* {room_name}\n"
+        f"🕒 *Time:* {dt_str}\n\n"
+        f"Please call or check on the home right away."
     )
 
     sent_count = 0
@@ -21161,6 +21165,7 @@ def send_private_panic_whatsapp(
         'total_recipients': len(clean_phones),
         'slot': slot_num,
         'room_name': room_name,
+        'house_name': display_house,
         'isolated_emergency_only': True,
     }
     if sent_count == 0:
