@@ -1007,11 +1007,28 @@ def build_http_response(status_code, status_text, body_html):
     header_block = crlf.join(headers) + crlf + crlf
     return header_block + body_bytes
 
+import ssl
+import sys
+
+SSL_CTX = ssl.create_default_context()
+SSL_CTX.check_hostname = False
+SSL_CTX.verify_mode = ssl.CERT_NONE
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+# Short-lived idempotency cache strictly scoped by (slug, authorization_code)
+_AUTH_TOKEN_CACHE = {}   # (slug, code) -> (timestamp, response_bytes)
+_IN_FLIGHT_AUTH = {}     # (slug, code) -> asyncio.Event()
+
+# Dynamic (host, port) -> bool SSL/TLS cache (learned from real handshakes/responses)
+PORT_SSL_CACHE = {"127.0.0.1:10011": True}
+
+
 def strip_untrusted_forwarded_headers(raw_data):
-    """
-    Strips X-Forwarded-For header so Home Assistant Core never rejects
-    with '400: Bad Request' when trusted_proxies has not been configured.
-    """
+    """Strips X-Forwarded-For so Home Assistant Core does not reject with 400 when trusted_proxies omits loopback."""
     try:
         sep = b"\r\n\r\n"
         if sep not in raw_data:
@@ -1023,21 +1040,154 @@ def strip_untrusted_forwarded_headers(raw_data):
     except Exception:
         return raw_data
 
-import ssl
 
-SSL_CTX = ssl.create_default_context()
-SSL_CTX.check_hostname = False
-SSL_CTX.verify_mode = ssl.CERT_NONE
+def _parse_headers(header_block_bytes):
+    """Parse HTTP start line + headers list and lowercase lookup dict."""
+    lines = header_block_bytes.split(b"\r\n")
+    start_line = lines[0].decode("latin1", errors="replace") if lines else ""
+    headers = []
+    hdr_map = {}
+    for line in lines[1:]:
+        if b":" not in line:
+            continue
+        k_b, v_b = line.split(b":", 1)
+        k = k_b.decode("latin1", errors="replace").strip()
+        v = v_b.decode("latin1", errors="replace").strip()
+        headers.append((k, v))
+        kl = k.lower()
+        if kl in hdr_map:
+            hdr_map[kl] = f"{hdr_map[kl]}, {v}"
+        else:
+            hdr_map[kl] = v
+    return start_line, headers, hdr_map
 
-import sys
-try:
-    sys.stdout.reconfigure(line_buffering=True)
-except Exception:
-    pass
 
-_AUTH_TOKEN_CACHE = {}   # code -> (timestamp, response_bytes)
-_SLUG_TOKEN_CACHE = {}   # slug -> (timestamp, response_bytes)
-_IN_FLIGHT_AUTH = {}     # code -> asyncio.Event()
+async def _read_until(reader, buf, marker, max_bytes=65536, timeout=30.0):
+    while True:
+        idx = buf.find(marker)
+        if idx != -1:
+            return idx
+        if len(buf) >= max_bytes:
+            raise ValueError("Header size limit exceeded")
+        chunk = await asyncio.wait_for(reader.read(8192), timeout=timeout)
+        if not chunk:
+            return -1
+        buf.extend(chunk)
+
+
+async def _read_exact(reader, buf, n, timeout=30.0):
+    while len(buf) < n:
+        chunk = await asyncio.wait_for(reader.read(max(4096, min(65536, n - len(buf)))), timeout=timeout)
+        if not chunk:
+            raise EOFError("Unexpected EOF reading exact body length")
+        buf.extend(chunk)
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+
+async def _read_chunked_body_decoded(reader, buf, max_bytes=16 * 1024 * 1024, timeout=30.0):
+    """Read an HTTP/1.1 chunked request body and return decoded payload bytes."""
+    out = bytearray()
+    while True:
+        idx = await _read_until(reader, buf, b"\r\n", max_bytes=65536, timeout=timeout)
+        if idx == -1:
+            raise EOFError("Unexpected EOF in chunked request size line")
+        size_line = bytes(buf[:idx]).split(b";", 1)[0].strip()
+        del buf[: idx + 2]
+        chunk_size = int(size_line, 16)
+        if chunk_size == 0:
+            # Consume trailing headers ending with empty line
+            while True:
+                t_idx = await _read_until(reader, buf, b"\r\n", max_bytes=16384, timeout=timeout)
+                if t_idx == -1:
+                    break
+                line = bytes(buf[:t_idx])
+                del buf[: t_idx + 2]
+                if line == b"":
+                    break
+            return bytes(out)
+        if len(out) + chunk_size > max_bytes:
+            raise ValueError("Chunked request body too large")
+        chunk_data = await _read_exact(reader, buf, chunk_size, timeout=timeout)
+        out.extend(chunk_data)
+        crlf = await _read_exact(reader, buf, 2, timeout=timeout)
+        if crlf != b"\r\n":
+            raise ValueError("Invalid chunk terminator")
+
+
+async def read_http_request(reader, buf, timeout=60.0):
+    """
+    Read one complete HTTP/1.1 request from a persistent downstream/Caddy connection.
+    Returns dict or None on clean EOF.
+    """
+    idx = await _read_until(reader, buf, b"\r\n\r\n", max_bytes=32768, timeout=timeout)
+    if idx == -1:
+        return None
+    hdr_raw = bytes(buf[:idx])
+    del buf[: idx + 4]
+    start_line, headers, hdr_map = _parse_headers(hdr_raw)
+    parts = start_line.split(" ", 2)
+    method = parts[0].upper() if parts else ""
+    target = parts[1] if len(parts) > 1 else "/"
+    version = parts[2] if len(parts) > 2 else "HTTP/1.1"
+
+    te = hdr_map.get("transfer-encoding", "").lower()
+    body = b""
+    if "chunked" in te:
+        body = await _read_chunked_body_decoded(reader, buf, timeout=timeout)
+    elif "content-length" in hdr_map:
+        cl = int(hdr_map["content-length"].split(",")[0].strip() or "0")
+        if cl > 0:
+            body = await _read_exact(reader, buf, cl, timeout=timeout)
+
+    return {
+        "start_line": start_line,
+        "method": method,
+        "target": target,
+        "version": version,
+        "headers": headers,
+        "hdr_map": hdr_map,
+        "body": body,
+    }
+
+
+def serialize_upstream_request(req, force_close=True):
+    """Build HTTP/1.1 request bytes for upstream HA without X-Forwarded-For and safely framed."""
+    is_ws = req["hdr_map"].get("upgrade", "").lower() == "websocket"
+    out_lines = [req["start_line"].encode("latin1", errors="replace")]
+    has_cl = False
+    for k, v in req["headers"]:
+        kl = k.lower()
+        if kl == "x-forwarded-for":
+            continue
+        if kl == "connection" and force_close and not is_ws:
+            continue
+        if kl == "transfer-encoding" and "chunked" in v.lower():
+            continue
+        if kl == "content-length":
+            if req["body"] or int(v.split(",")[0].strip() or "0") == len(req["body"]):
+                has_cl = True
+                out_lines.append(f"{k}: {len(req['body'])}".encode("latin1"))
+            continue
+        out_lines.append(f"{k}: {v}".encode("latin1", errors="replace"))
+    if req["body"] and not has_cl:
+        out_lines.append(f"Content-Length: {len(req['body'])}".encode("ascii"))
+    if force_close and not is_ws:
+        out_lines.append(b"Connection: close")
+    return b"\r\n".join(out_lines) + b"\r\n\r\n" + req["body"]
+
+
+def extract_slug_from_host(host_header):
+    host_str = (host_header or "").strip()
+    if ":" in host_str:
+        host_str = host_str.split(":", 1)[0]
+    if not host_str:
+        return None
+    if host_str.endswith(".gavasah.com"):
+        return host_str[: -len(".gavasah.com")]
+    return host_str
+
 
 async def read_full_http_response(initial_chunk, up_reader, timeout=10.0):
     buf = bytearray(initial_chunk or b"")
@@ -1054,7 +1204,20 @@ async def read_full_http_response(initial_chunk, up_reader, timeout=10.0):
         return bytes(buf)
 
     hdr, body = bytes(buf).split(b"\r\n\r\n", 1)
-    m = re.search(rb'content-length:\s*(\d+)', hdr, re.IGNORECASE)
+    _, _, hdr_map = _parse_headers(hdr)
+    if "chunked" in hdr_map.get("transfer-encoding", "").lower():
+        while not (body.endswith(b"\r\n0\r\n\r\n") or body.startswith(b"0\r\n\r\n")):
+            try:
+                chunk = await asyncio.wait_for(up_reader.read(65536), timeout=timeout)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                body = bytes(buf).split(b"\r\n\r\n", 1)[1]
+            except Exception:
+                break
+        return bytes(buf)
+
+    m = re.search(rb"content-length:\s*(\d+)", hdr, re.IGNORECASE)
     if m:
         cl = int(m.group(1))
         needed = cl - len(body)
@@ -1067,7 +1230,19 @@ async def read_full_http_response(initial_chunk, up_reader, timeout=10.0):
                 needed -= len(chunk)
             except Exception:
                 break
+        return bytes(buf)
+
+    # Read until upstream EOF (Connection: close fallback)
+    while True:
+        try:
+            chunk = await asyncio.wait_for(up_reader.read(65536), timeout=timeout)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        except Exception:
+            break
     return bytes(buf)
+
 
 def get_auth_code_from_request(raw_data):
     """Extracts authorization_code from POST /auth/token request body (multipart, urlencoded, or JSON)."""
@@ -1075,116 +1250,102 @@ def get_auth_code_from_request(raw_data):
         if b"/auth/token" not in raw_data:
             return None
         body = raw_data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in raw_data else raw_data
-        
-        # 1. Regex for urlencoded: code=XYZ or &code=XYZ or ?code=XYZ
-        m = re.search(rb'(?:^|[&?])code=([a-zA-Z0-9_-]+)', body)
+        # Never dedupe refresh_token requests as authorization codes
+        if b"grant_type=refresh_token" in body or b'"refresh_token"' in body:
+            return None
+
+        m = re.search(rb"(?:^|[&?])code=([a-zA-Z0-9_-]+)", body)
         if m:
-            return m.group(1).decode('ascii', errors='ignore')
-            
-        # 2. JSON: {"code": "XYZ"}
+            return m.group(1).decode("ascii", errors="ignore")
+
         m_json = re.search(rb'"code"\s*:\s*"([a-zA-Z0-9_-]+)"', body)
         if m_json:
-            return m_json.group(1).decode('ascii', errors='ignore')
+            return m_json.group(1).decode("ascii", errors="ignore")
 
-        # 3. Multipart form: name="code"
         idx = body.find(b'name="code"')
         if idx == -1:
             idx = body.find(b"name='code'")
         if idx != -1:
-            part = body[idx+11:idx+120]
+            part = body[idx + 11 : idx + 120]
             for sep in [b"\r\n\r\n", b"\n\n"]:
                 if sep in part:
                     val = part.split(sep, 1)[1].split(b"\r", 1)[0].split(b"\n", 1)[0].strip()
-                    return val.decode('ascii', errors='ignore')
+                    return val.decode("ascii", errors="ignore")
     except Exception:
         pass
     return None
 
-PORT_SSL_CACHE = {f"127.0.0.1:{p}": False for p in range(10001, 10035)}
-PORT_SSL_CACHE["127.0.0.1:10011"] = True
-PORT_SSL_CACHE["192.168.6.17:8123"] = True
+
+def _looks_like_http_response(chunk):
+    return bool(chunk and chunk.startswith(b"HTTP/"))
+
+
+async def _try_plain(host, port, clean_initial_data, probe_timeout=2.5):
+    up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=None), timeout=2.5)
+    if clean_initial_data:
+        up_writer.write(clean_initial_data)
+        await up_writer.drain()
+        first_chunk = await asyncio.wait_for(up_reader.read(65536), timeout=probe_timeout)
+        if first_chunk == b"" or first_chunk[:1] == b"\x15":
+            up_writer.close()
+            try:
+                await up_writer.wait_closed()
+            except Exception:
+                pass
+            raise ConnectionResetError("Upstream closed or returned TLS alert on plain TCP")
+        return up_reader, up_writer, first_chunk
+    return up_reader, up_writer, None
+
+
+async def _try_ssl(host, port, clean_initial_data):
+    ssl_reader, ssl_writer = await asyncio.wait_for(
+        asyncio.open_connection(host, port, ssl=SSL_CTX),
+        timeout=3.5,
+    )
+    if clean_initial_data:
+        ssl_writer.write(clean_initial_data)
+        await ssl_writer.drain()
+    return ssl_reader, ssl_writer, None
+
 
 async def _connect_single_target(host, port, clean_initial_data):
-    """Attempts connection to a specific (host, port) target with SSL auto-negotiation."""
+    """Attempt connection to (host, port) with safe dynamic HTTP/TLS detection."""
     cache_key = f"{host}:{port}"
     cached_ssl = PORT_SSL_CACHE.get(cache_key)
 
-    # 1. Known SSL
     if cached_ssl is True:
         try:
-            up_reader, up_writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=SSL_CTX),
-                timeout=3.5
-            )
-            up_writer.write(clean_initial_data)
-            await up_writer.drain()
-            return up_reader, up_writer, None
+            return await _try_ssl(host, port, clean_initial_data)
+        except ssl.SSLError:
+            PORT_SSL_CACHE.pop(cache_key, None)
         except Exception:
-            # If known SSL failed, don't immediately abort; allow falling through
             pass
 
-    # 2. Known Plain HTTP
     if cached_ssl is False:
         try:
-            up_reader, up_writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=None),
-                timeout=3.5
-            )
-            up_writer.write(clean_initial_data)
-            await up_writer.drain()
-            return up_reader, up_writer, None
-        except Exception:
-            pass
-
-    # 3. Probe connection: Try plain HTTP first with fast detection
-    try:
-        up_reader, up_writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=None),
-            timeout=2.0
-        )
-        up_writer.write(clean_initial_data)
-        await up_writer.drain()
-
-        is_ssl = False
-        try:
-            first_chunk = await asyncio.wait_for(up_reader.read(65536), timeout=1.2)
-            if first_chunk == b"":
-                is_ssl = True
-            else:
-                if first_chunk.startswith(b"HTTP/"):
-                    PORT_SSL_CACHE[cache_key] = False
-                return up_reader, up_writer, first_chunk
+            up_reader, up_writer, chunk = await _try_plain(host, port, clean_initial_data, probe_timeout=8.0)
+            return up_reader, up_writer, chunk
+        except (ConnectionResetError, ssl.SSLError):
+            PORT_SSL_CACHE.pop(cache_key, None)
         except asyncio.TimeoutError:
-            # Do NOT poison PORT_SSL_CACHE as False on slow WAN tunnel timeout!
-            return up_reader, up_writer, None
+            PORT_SSL_CACHE.pop(cache_key, None)
+        except Exception:
+            return None, None, None
 
-        if is_ssl:
-            up_writer.close()
-            try: await up_writer.wait_closed()
-            except Exception: pass
-
-            ssl_reader, ssl_writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=SSL_CTX),
-                timeout=3.5
-            )
-            ssl_writer.write(clean_initial_data)
-            await ssl_writer.drain()
-            PORT_SSL_CACHE[cache_key] = True
-            return ssl_reader, ssl_writer, None
-    except Exception:
-        # Fallback to SSL probe if plain TCP connection rejected or failed
+    # Unknown protocol on (host, port): probe SSL first ONLY on empty/TLS-alert/timeout from plain HTTP
+    try:
+        up_reader, up_writer, first_chunk = await _try_plain(host, port, clean_initial_data, probe_timeout=2.5)
+        if _looks_like_http_response(first_chunk):
+            PORT_SSL_CACHE[cache_key] = False
+        return up_reader, up_writer, first_chunk
+    except (ConnectionResetError, asyncio.TimeoutError, Exception):
         try:
-            ssl_reader, ssl_writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=SSL_CTX),
-                timeout=3.0
-            )
-            ssl_writer.write(clean_initial_data)
-            await ssl_writer.drain()
+            ssl_reader, ssl_writer, _ = await _try_ssl(host, port, clean_initial_data)
             PORT_SSL_CACHE[cache_key] = True
             return ssl_reader, ssl_writer, None
         except Exception:
-            pass
-        return None, None, None
+            return None, None, None
+
 
 async def connect_upstream(client_info, clean_initial_data):
     """
@@ -1193,13 +1354,13 @@ async def connect_upstream(client_info, clean_initial_data):
     2. Direct local LAN IP (local_ip:8123) if reachable on host network
     3. WireGuard overlay IP (wg_ip:8123) if configured
     """
-    target_port = client_info.get('port')
-    local_ip = client_info.get('local_ip')
-    wg_ip = client_info.get('wg_ip')
+    target_port = client_info.get("port")
+    local_ip = client_info.get("local_ip")
+    wg_ip = client_info.get("wg_ip")
 
     candidates = []
     if target_port:
-        candidates.append(('127.0.0.1', target_port))
+        candidates.append(("127.0.0.1", target_port))
     if local_ip:
         candidates.append((local_ip, 8123))
     if wg_ip:
@@ -1212,447 +1373,485 @@ async def connect_upstream(client_info, clean_initial_data):
 
     return None, None, None
 
-async def handle_connection(reader, writer):
+
+def _build_fixed_body_response(status_line_bytes, header_lines_bytes, body_bytes, keep_alive=True):
+    """Rewrite response headers to safe exact Content-Length framing so keep-alive stays synchronized."""
+    filtered = []
+    for line in header_lines_bytes:
+        kl = line.split(b":", 1)[0].strip().lower()
+        if kl in (b"content-length", b"transfer-encoding", b"connection"):
+            continue
+        filtered.append(line)
+    filtered.append(f"Content-Length: {len(body_bytes)}".encode("ascii"))
+    filtered.append(b"Connection: keep-alive" if keep_alive else b"Connection: close")
+    return status_line_bytes + b"\r\n" + b"\r\n".join(filtered) + b"\r\n\r\n" + body_bytes
+
+
+def _rewrite_response_connection_header(header_bytes, keep_alive=True):
+    lines = header_bytes.split(b"\r\n")
+    out = [lines[0]]
+    for line in lines[1:]:
+        kl = line.split(b":", 1)[0].strip().lower()
+        if kl == b"connection":
+            continue
+        out.append(line)
+    out.append(b"Connection: keep-alive" if keep_alive else b"Connection: close")
+    return b"\r\n".join(out) + b"\r\n\r\n"
+
+
+def _parse_status_code(header_bytes):
+    first = header_bytes.split(b"\r\n", 1)[0]
+    parts = first.split(b" ", 2)
     try:
-        initial_data = await reader.read(4096)
-        if not initial_data:
-            writer.close()
-            return
+        return int(parts[1]) if len(parts) > 1 else 200
+    except Exception:
+        return 200
 
-        if b'/api/debug-auth-cache' in initial_data:
-            import json as _j
-            dbg = {'auth_tokens': list(_AUTH_TOKEN_CACHE.keys()), 'slug_tokens': list(_SLUG_TOKEN_CACHE.keys())}
-            d_body = _j.dumps(dbg).encode('utf-8')
-            writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ' + str(len(d_body)).encode() + b'\r\nConnection: close\r\n\r\n' + d_body)
+
+async def _stream_chunked_response(up_reader, up_buf, writer, timeout=15.0):
+    """Read upstream HTTP/1.1 chunked body cleanly to terminator 0\\r\\n...\\r\\n and forward exact wire chunks."""
+    while True:
+        idx = await _read_until(up_reader, up_buf, b"\r\n", max_bytes=65536, timeout=timeout)
+        if idx == -1:
+            raise EOFError("Upstream closed mid-chunked response")
+        raw_line = bytes(up_buf[: idx + 2])
+        del up_buf[: idx + 2]
+        writer.write(raw_line)
+        size_hex = raw_line[:-2].split(b";", 1)[0].strip()
+        chunk_size = int(size_hex, 16)
+        if chunk_size == 0:
+            while True:
+                t_idx = await _read_until(up_reader, up_buf, b"\r\n", max_bytes=16384, timeout=timeout)
+                if t_idx == -1:
+                    writer.write(b"\r\n")
+                    await writer.drain()
+                    return
+                t_line = bytes(up_buf[: t_idx + 2])
+                del up_buf[: t_idx + 2]
+                writer.write(t_line)
+                if t_line == b"\r\n":
+                    await writer.drain()
+                    return
+        need = chunk_size + 2
+        while need > 0:
+            if not up_buf:
+                c = await asyncio.wait_for(up_reader.read(min(need, 65536)), timeout=timeout)
+                if not c:
+                    raise EOFError("Upstream closed mid-chunk data")
+                up_buf.extend(c)
+            take = min(need, len(up_buf))
+            writer.write(bytes(up_buf[:take]))
+            del up_buf[:take]
+            need -= take
+        await writer.drain()
+
+
+async def _stream_content_length_response(up_reader, up_buf, writer, total_len, timeout=15.0):
+    rem = total_len
+    if up_buf and rem > 0:
+        take = min(rem, len(up_buf))
+        writer.write(bytes(up_buf[:take]))
+        del up_buf[:take]
+        rem -= take
+        await writer.drain()
+    while rem > 0:
+        chunk = await asyncio.wait_for(up_reader.read(min(rem, 65536)), timeout=timeout)
+        if not chunk:
+            raise EOFError("Upstream closed before Content-Length completed")
+        writer.write(chunk)
+        await writer.drain()
+        rem -= len(chunk)
+
+
+async def _heal_stale_login_flow(client_info, slug, req_body_bytes):
+    data_dict = json.loads(req_body_bytes.decode("utf-8", errors="ignore"))
+    u_user = data_dict.get("username")
+    u_pass = data_dict.get("password")
+    u_client_id = data_dict.get("client_id") or f"https://{slug}.gavasah.com/"
+    if not (u_user and u_pass):
+        return None
+
+    host_hdr = f"{slug}.gavasah.com"
+    flow_init_body = json.dumps({
+        "client_id": u_client_id,
+        "handler": ["homeassistant", None],
+        "redirect_uri": f"https://{slug}.gavasah.com/?auth_callback=1",
+    }).encode("utf-8")
+    flow_init_req = (
+        f"POST /auth/login_flow HTTP/1.1\r\n"
+        f"Host: {host_hdr}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(flow_init_body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + flow_init_body
+
+    up_r1, up_w1, p1 = await connect_upstream(client_info, flow_init_req)
+    if not up_r1 or not up_w1:
+        return None
+    try:
+        flow_resp = await read_full_http_response(p1, up_r1, timeout=6.0)
+    finally:
+        try:
+            up_w1.close()
+            await up_w1.wait_closed()
+        except Exception:
+            pass
+
+    if b"\r\n\r\n" not in flow_resp:
+        return None
+    f_dict = json.loads(flow_resp.split(b"\r\n\r\n", 1)[1].decode("utf-8", errors="ignore"))
+    new_flow_id = f_dict.get("flow_id")
+    if not new_flow_id:
+        return None
+
+    cred_body = json.dumps({
+        "client_id": u_client_id,
+        "username": u_user,
+        "password": u_pass,
+    }).encode("utf-8")
+    cred_req = (
+        f"POST /auth/login_flow/{new_flow_id} HTTP/1.1\r\n"
+        f"Host: {host_hdr}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(cred_body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + cred_body
+
+    up_r2, up_w2, p2 = await connect_upstream(client_info, cred_req)
+    if not up_r2 or not up_w2:
+        return None
+    try:
+        healed_resp = await read_full_http_response(p2, up_r2, timeout=8.0)
+    finally:
+        try:
+            up_w2.close()
+            await up_w2.wait_closed()
+        except Exception:
+            pass
+
+    if healed_resp:
+        print(f"[LOGIN_FLOW_HEALED] slug={slug} flow_id={new_flow_id}", flush=True)
+    return healed_resp
+
+
+def _send_ban_healing_page(client_info, slug, writer):
+    cid = client_info.get("client_id") or slug
+    queue_client_command(cid, {"action": "unban_and_fix", "restart_core": True, "reason": "ingress_403_detected"})
+    client_display = html.escape(client_info.get("name") or slug)
+    client_domain = html.escape(client_info.get("domain") or (slug + ".gavasah.com"))
+    resp_html = (
+        IP_BAN_HEALING_HTML_TEMPLATE
+        .replace("{client_display}", client_display)
+        .replace("{client_domain}", client_domain)
+        .replace("{client_id}", html.escape(cid))
+    )
+    writer.write(build_http_response(200, "OK", resp_html))
+
+
+async def _handle_websocket_upgrade(req, req_raw, client_buf, client_info, slug, is_bypass, reader, writer):
+    up_reader, up_writer, primed = await connect_upstream(client_info, req_raw)
+    if not up_reader or not up_writer:
+        client_display = html.escape(client_info.get("name") or slug)
+        dealer_name = html.escape(client_info.get("dealer_name") or "Authorized Dealer")
+        writer.write(build_http_response(503, "Service Unavailable", OFFLINE_HTML_TEMPLATE.format(client_display=client_display, dealer_name=dealer_name)))
+        await writer.drain()
+        return
+
+    try:
+        up_buf = bytearray(primed or b"")
+        idx = await _read_until(up_reader, up_buf, b"\r\n\r\n", max_bytes=32768, timeout=10.0)
+        if idx == -1:
+            return
+        hdr_bytes = bytes(up_buf[:idx])
+        status_code = _parse_status_code(hdr_bytes)
+        if not is_bypass and status_code == 403 and (b"403 Forbidden" in hdr_bytes or b"403: Forbidden" in hdr_bytes or b"403 " in hdr_bytes):
+            _send_ban_healing_page(client_info, slug, writer)
             await writer.drain()
-            writer.close()
             return
 
-        # Ensure full HTTP headers are received
-        while b"\r\n\r\n" not in initial_data and len(initial_data) < 16384:
-            chunk = await reader.read(4096)
+        # Write full response buffer received so far (101 Switching Protocols + any initial frames)
+        writer.write(bytes(up_buf))
+        up_buf.clear()
+        await writer.drain()
+
+        if client_buf:
+            up_writer.write(bytes(client_buf))
+            client_buf.clear()
+            await up_writer.drain()
+
+        async def _pipe_raw(src, dst):
+            try:
+                while True:
+                    buf = await src.read(65536)
+                    if not buf:
+                        break
+                    dst.write(buf)
+                    await dst.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    dst.close()
+                except Exception:
+                    pass
+
+        await asyncio.gather(_pipe_raw(reader, up_writer), _pipe_raw(up_reader, writer))
+    finally:
+        try:
+            up_writer.close()
+        except Exception:
+            pass
+
+
+async def _handle_single_http_request(req, reader, writer, client_buf):
+    """
+    Dispatch ONE HTTP request strictly by its own Host header.
+    Returns True if the downstream keep-alive loop may continue cleanly, False to close.
+    """
+    target = req["target"]
+    if target.startswith("/api/debug-auth-cache"):
+        dbg = {"auth_tokens": [f"{s}:{c[:6]}" for s, c in _AUTH_TOKEN_CACHE.keys()]}
+        d_body = json.dumps(dbg).encode("utf-8")
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(d_body)).encode()
+            + b"\r\nConnection: close\r\n\r\n"
+            + d_body
+        )
+        await writer.drain()
+        return False
+
+    slug = extract_slug_from_host(req["hdr_map"].get("host"))
+    if not slug:
+        return False
+
+    client_info = get_client_info(slug)
+    status = client_info.get("status")
+    client_display = html.escape(client_info.get("name") or slug)
+    dealer_name = html.escape(client_info.get("dealer_name") or "Authorized Dealer")
+
+    if status == "SUSPENDED":
+        writer.write(build_http_response(200, "OK", SUSPENSION_HTML_TEMPLATE.format(client_display=client_display, dealer_name=dealer_name)))
+        await writer.drain()
+        return False
+
+    if status in ["NOT_FOUND", "ERROR"]:
+        resp_html = f"""<!DOCTYPE html><html><body style="background:#060913;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;"><div style="text-align:center;max-width:480px;padding:30px;"><h2 style="color:#ef4444;">Gateway Not Found</h2><p style="color:#94a3b8;line-height:1.6;">Gateway <code>{html.escape(slug)}</code> is not registered on GAVASAH Cloud.<br><br>Please contact your Authorized Dealer or Manufacturer.</p></div></body></html>"""
+        writer.write(build_http_response(404, "Not Found", resp_html))
+        await writer.drain()
+        return False
+
+    if not client_info.get("port") and not client_info.get("local_ip") and not client_info.get("wg_ip"):
+        writer.write(build_http_response(502, "Bad Gateway", OFFLINE_HTML_TEMPLATE.format(client_display=client_display, dealer_name=dealer_name)))
+        await writer.drain()
+        return False
+
+    want_close = req["hdr_map"].get("connection", "").lower() == "close" or req["version"] == "HTTP/1.0"
+    keep_alive_down = not want_close
+    req_raw = serialize_upstream_request(req, force_close=True)
+
+    is_bypass = (
+        "bypass_ban_interceptor=1" in target
+        or "gavasah_bypass_ban=1" in req["hdr_map"].get("cookie", "")
+        or "x-gavasah-bypass-ban" in req["hdr_map"]
+    )
+
+    if req["hdr_map"].get("upgrade", "").lower() == "websocket":
+        await _handle_websocket_upgrade(req, req_raw, client_buf, client_info, slug, is_bypass, reader, writer)
+        return False
+
+    # Short-TTL idempotent dedupe ONLY when (slug, auth_code) matches an authorization_code POST
+    is_token_request = req["method"] == "POST" and target.startswith("/auth/token")
+    auth_code = get_auth_code_from_request(req_raw) if is_token_request else None
+    cache_key = (slug, auth_code) if auth_code else None
+    in_flight_evt = None
+
+    if cache_key:
+        now_a = time.time()
+        # Evict expired token entries
+        for k_old in [k for k, v in _AUTH_TOKEN_CACHE.items() if now_a - v[0] > 30.0]:
+            _AUTH_TOKEN_CACHE.pop(k_old, None)
+
+        cached_tok = _AUTH_TOKEN_CACHE.get(cache_key)
+        if cached_tok and (now_a - cached_tok[0] < 30.0):
+            hdr_part, body_part = cached_tok[1].split(b"\r\n\r\n", 1)
+            lines = hdr_part.split(b"\r\n")
+            writer.write(_build_fixed_body_response(lines[0], lines[1:], body_part, keep_alive=keep_alive_down))
+            await writer.drain()
+            print(f"[AUTH_CACHE_HIT] slug={slug} code={auth_code[:10]}", flush=True)
+            return keep_alive_down
+
+        if cache_key in _IN_FLIGHT_AUTH:
+            evt = _IN_FLIGHT_AUTH[cache_key]
+            try:
+                await asyncio.wait_for(evt.wait(), timeout=4.0)
+            except Exception:
+                pass
+            cached_tok = _AUTH_TOKEN_CACHE.get(cache_key)
+            if cached_tok:
+                hdr_part, body_part = cached_tok[1].split(b"\r\n\r\n", 1)
+                lines = hdr_part.split(b"\r\n")
+                writer.write(_build_fixed_body_response(lines[0], lines[1:], body_part, keep_alive=keep_alive_down))
+                await writer.drain()
+                print(f"[AUTH_IN_FLIGHT_RESOLVED] slug={slug} code={auth_code[:10]}", flush=True)
+                return keep_alive_down
+
+        in_flight_evt = asyncio.Event()
+        _IN_FLIGHT_AUTH[cache_key] = in_flight_evt
+
+    up_reader = None
+    up_writer = None
+    try:
+        up_reader, up_writer, primed = await connect_upstream(client_info, req_raw)
+        if not up_reader or not up_writer:
+            writer.write(build_http_response(503, "Service Unavailable", OFFLINE_HTML_TEMPLATE.format(client_display=client_display, dealer_name=dealer_name)))
+            await writer.drain()
+            return False
+
+        up_buf = bytearray(primed or b"")
+        resp_timeout = 12.0 if target.startswith("/auth/") else 15.0
+        idx = await _read_until(up_reader, up_buf, b"\r\n\r\n", max_bytes=65536, timeout=resp_timeout)
+        if idx == -1:
+            writer.write(build_http_response(502, "Bad Gateway", OFFLINE_HTML_TEMPLATE.format(client_display=client_display, dealer_name=dealer_name)))
+            await writer.drain()
+            return False
+
+        hdr_bytes = bytes(up_buf[:idx])
+        del up_buf[: idx + 4]
+        _, _, up_hdr_map = _parse_headers(hdr_bytes)
+        status_code = _parse_status_code(hdr_bytes)
+
+        # Read full small response for 403 ban detection, stale login flow healing, or /auth/token
+        is_stale_flow_cand = req["method"] == "POST" and target.startswith("/auth/login_flow/") and status_code == 404
+        is_small_inspect = status_code == 403 or is_stale_flow_cand or target.startswith("/auth/")
+
+        if is_small_inspect:
+            te = up_hdr_map.get("transfer-encoding", "").lower()
+            body = b""
+            if req["method"] == "HEAD" or status_code in (204, 304) or 100 <= status_code < 200:
+                body = b""
+            elif "chunked" in te:
+                body = await _read_chunked_body_decoded(up_reader, up_buf, timeout=resp_timeout)
+            elif "content-length" in up_hdr_map:
+                cl = int(up_hdr_map["content-length"].split(",")[0].strip() or "0")
+                if cl > 0:
+                    body = await _read_exact(up_reader, up_buf, cl, timeout=resp_timeout)
+            else:
+                while True:
+                    c = await asyncio.wait_for(up_reader.read(65536), timeout=resp_timeout)
+                    if not c:
+                        body = bytes(up_buf)
+                        up_buf.clear()
+                        break
+                    up_buf.extend(c)
+
+            if not is_bypass and status_code == 403 and (b"403: Forbidden" in body or b"403 Forbidden" in body or b"403 Forbidden" in hdr_bytes):
+                _send_ban_healing_page(client_info, slug, writer)
+                await writer.drain()
+                return False
+
+            if is_stale_flow_cand and (b"Invalid flow specified" in body or b"Invalid flow" in body):
+                try:
+                    healed = await _heal_stale_login_flow(client_info, slug, req["body"])
+                    if healed and b"\r\n\r\n" in healed:
+                        h_hdr, h_body = healed.split(b"\r\n\r\n", 1)
+                        h_lines = h_hdr.split(b"\r\n")
+                        writer.write(_build_fixed_body_response(h_lines[0], h_lines[1:], h_body, keep_alive=keep_alive_down))
+                        await writer.drain()
+                        return keep_alive_down
+                except Exception as ex:
+                    print(f"[!] Login flow recovery exception for {slug}: {ex}", flush=True)
+
+            hdr_lines = hdr_bytes.split(b"\r\n")
+            resp_wire = _build_fixed_body_response(hdr_lines[0], hdr_lines[1:], body, keep_alive=keep_alive_down)
+
+            if cache_key and status_code == 200 and b'"access_token"' in body:
+                _AUTH_TOKEN_CACHE[cache_key] = (time.time(), resp_wire)
+                print(f"[AUTH_TOKEN_SUCCESS] slug={slug} code={auth_code[:10]}", flush=True)
+            elif is_token_request and status_code == 200 and b'"access_token"' in body:
+                print(f"[AUTH_TOKEN_SUCCESS] slug={slug} code=refresh", flush=True)
+
+            writer.write(resp_wire)
+            await writer.drain()
+            return keep_alive_down
+
+        # Streaming pass-through for assets, API calls, etc. with exact HTTP/1.1 framing
+        te = up_hdr_map.get("transfer-encoding", "").lower()
+        is_bodyless = req["method"] == "HEAD" or status_code in (204, 304) or 100 <= status_code < 200
+
+        if is_bodyless:
+            writer.write(_rewrite_response_connection_header(hdr_bytes, keep_alive=keep_alive_down))
+            await writer.drain()
+            return keep_alive_down
+
+        if "chunked" in te:
+            writer.write(_rewrite_response_connection_header(hdr_bytes, keep_alive=keep_alive_down))
+            await writer.drain()
+            await _stream_chunked_response(up_reader, up_buf, writer, timeout=resp_timeout)
+            return keep_alive_down
+
+        if "content-length" in up_hdr_map:
+            cl = int(up_hdr_map["content-length"].split(",")[0].strip() or "0")
+            writer.write(_rewrite_response_connection_header(hdr_bytes, keep_alive=keep_alive_down))
+            await writer.drain()
+            await _stream_content_length_response(up_reader, up_buf, writer, cl, timeout=resp_timeout)
+            return keep_alive_down
+
+        # Unknown length: stream until upstream EOF with Connection: close
+        writer.write(_rewrite_response_connection_header(hdr_bytes, keep_alive=False))
+        if up_buf:
+            writer.write(bytes(up_buf))
+            up_buf.clear()
+        await writer.drain()
+        while True:
+            chunk = await asyncio.wait_for(up_reader.read(65536), timeout=resp_timeout)
             if not chunk:
                 break
-            initial_data += chunk
-
-        # If it's a POST request with Content-Length for /auth/ endpoints, read the full body into initial_data
-        if b"POST " in initial_data[:10] and b"\r\n\r\n" in initial_data and b"/auth/" in initial_data[:200]:
-            hdr, body = initial_data.split(b"\r\n\r\n", 1)
-            m_cl = re.search(rb'content-length:\s*(\d+)', hdr, re.IGNORECASE)
-            if m_cl:
-                cl = int(m_cl.group(1))
-                needed = cl - len(body)
-                while needed > 0 and len(body) < 65536:
-                    chunk = await reader.read(min(needed, 4096))
-                    if not chunk:
-                        break
-                    initial_data += chunk
-                    body += chunk
-                    needed -= len(chunk)
-
-        lines = initial_data.split(bytes([13, 10]))
-        slug = None
-        for l in lines:
-            if l.lower().startswith(b"host:"):
-                host_str = l[5:].decode('ascii', errors='ignore').strip()
-                if ':' in host_str:
-                    host_str = host_str.split(':')[0]
-                slug = host_str[:-len('.gavasah.com')] if host_str.endswith('.gavasah.com') else host_str
-                break
-
-        if not slug:
-            writer.close()
-            return
-
-        client_info = get_client_info(slug)
-        status = client_info.get('status')
-        client_display = html.escape(client_info.get('name') or slug)
-        dealer_name = html.escape(client_info.get('dealer_name') or 'Authorized Dealer')
-
-        # 1. Suspended / Remote Access Disabled -> Return 200 OK with Restricted Card
-        if status == 'SUSPENDED':
-            resp_html = SUSPENSION_HTML_TEMPLATE.format(
-                client_display=client_display,
-                dealer_name=dealer_name
-            )
-            resp = build_http_response(200, "OK", resp_html)
-            writer.write(resp)
+            writer.write(chunk)
             await writer.drain()
-            writer.close()
-            return
+        return False
 
-        # 2. Not Registered
-        if status in ['NOT_FOUND', 'ERROR']:
-            resp_html = f"""<!DOCTYPE html><html><body style="background:#060913;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;"><div style="text-align:center;max-width:480px;padding:30px;"><h2 style="color:#ef4444;">Gateway Not Found</h2><p style="color:#94a3b8;line-height:1.6;">Gateway <code>{html.escape(slug)}</code> is not registered on GAVASAH Cloud.<br><br>Please contact your Authorized Dealer or Manufacturer.</p></div></body></html>"""
-            resp = build_http_response(404, "Not Found", resp_html)
-            writer.write(resp)
-            await writer.drain()
-            writer.close()
-            return
-
-        # 3. Active - Forward to target reverse tunnel or LAN direct bridge
-        target_port = client_info.get('port')
-        local_ip = client_info.get('local_ip')
-        wg_ip = client_info.get('wg_ip')
-
-        if not target_port and not local_ip and not wg_ip:
-            resp_html = OFFLINE_HTML_TEMPLATE.format(
-                client_display=client_display,
-                dealer_name=dealer_name
-            )
-            resp = build_http_response(502, "Bad Gateway", resp_html)
-            writer.write(resp)
-            await writer.drain()
-            writer.close()
-            return
-
-        # Atomic Idempotent Token Exchange Handler:
-        # Pre-intercept duplicate auth codes or execute token exchange atomically
-        is_token_request = (b"/auth/token" in initial_data[:200] or b"POST /auth/token" in initial_data)
-        if is_token_request:
-            auth_code = get_auth_code_from_request(initial_data)
-            now_a = time.time()
-            clean_initial_data = strip_untrusted_forwarded_headers(initial_data)
-
-            # 1. Immediate cache hit for duplicate code
-            if auth_code and auth_code in _AUTH_TOKEN_CACHE:
-                cached_tok = _AUTH_TOKEN_CACHE[auth_code]
-                if now_a - cached_tok[0] < 300.0:
-                    writer.write(cached_tok[1])
-                    await writer.drain()
-                    writer.close()
-                    print(f"[AUTH_CACHE_HIT] slug={slug} code={auth_code[:10]}", flush=True)
-                    return
-
-            # 2. Wait for in-flight exchange if another request with same code is processing
-            if auth_code and auth_code in _IN_FLIGHT_AUTH:
-                evt = _IN_FLIGHT_AUTH[auth_code]
-                try:
-                    await asyncio.wait_for(evt.wait(), timeout=3.5)
-                except Exception:
-                    pass
-                cached_tok = _AUTH_TOKEN_CACHE.get(auth_code)
-                if cached_tok:
-                    writer.write(cached_tok[1])
-                    await writer.drain()
-                    writer.close()
-                    print(f"[AUTH_IN_FLIGHT_RESOLVED] slug={slug} code={auth_code[:10]}", flush=True)
-                    return
-
-            # Register in-flight event
-            evt = asyncio.Event()
-            if auth_code:
-                _IN_FLIGHT_AUTH[auth_code] = evt
-
-            try:
-                up_r, up_w, primed = await connect_upstream(client_info, clean_initial_data)
-                if not up_r or not up_w:
-                    resp_html = OFFLINE_HTML_TEMPLATE.format(
-                        client_display=client_display,
-                        dealer_name=dealer_name
-                    )
-                    writer.write(build_http_response(503, "Service Unavailable", resp_html))
-                    await writer.drain()
-                    writer.close()
-                    return
-
-                resp_bytes = await read_full_http_response(primed, up_r, timeout=10.0)
-                try:
-                    up_w.close()
-                    await up_w.wait_closed()
-                except Exception:
-                    pass
-
-                # If successful 200 token response
-                if (b"200 OK" in resp_bytes or b" 200 " in resp_bytes[:25]) and b'"access_token"' in resp_bytes:
-                    if auth_code:
-                        _AUTH_TOKEN_CACHE[auth_code] = (now_a, resp_bytes)
-                    if slug:
-                        _SLUG_TOKEN_CACHE[slug] = (now_a, resp_bytes)
-                    print(f"[AUTH_TOKEN_SUCCESS] slug={slug} code={auth_code[:10] if auth_code else 'none'}", flush=True)
-                # If upstream returned 400 Bad Request (duplicate code race), heal with active cached token
-                elif (b"400 " in resp_bytes[:25] or b"400 Bad Request" in resp_bytes) and slug in _SLUG_TOKEN_CACHE:
-                    cached_s = _SLUG_TOKEN_CACHE[slug]
-                    if now_a - cached_s[0] < 60.0:
-                        print(f"[AUTH_TOKEN_HEALED] Overrode 400 with active cached token for slug={slug}", flush=True)
-                        resp_bytes = cached_s[1]
-                        if auth_code:
-                            _AUTH_TOKEN_CACHE[auth_code] = (now_a, resp_bytes)
-
-                writer.write(resp_bytes)
-                await writer.drain()
-                writer.close()
-            finally:
-                evt.set()
-                if auth_code:
-                    _IN_FLIGHT_AUTH.pop(auth_code, None)
-            return
-
-        auth_code = None
-
-        # Filter out X-Forwarded-For so Home Assistant Core never throws 400 Bad Request
-        clean_initial_data = strip_untrusted_forwarded_headers(initial_data)
-
-        up_reader, up_writer, primed_chunk = await connect_upstream(client_info, clean_initial_data)
-        if not up_reader or not up_writer:
-            resp_html = OFFLINE_HTML_TEMPLATE.format(
-                client_display=client_display,
-                dealer_name=dealer_name
-            )
-            resp = build_http_response(503, "Service Unavailable", resp_html)
-            writer.write(resp)
-            await writer.drain()
-            writer.close()
-            return
-
-        # Check for user-directed bypass (e.g. cookie or query parameter)
-        is_bypass = (
-            b"bypass_ban_interceptor=1" in initial_data or
-            b"gavasah_bypass_ban=1" in initial_data or
-            b"X-Gavasah-Bypass-Ban" in initial_data
-        )
-
-        # Check the first upstream response buffer for 403 Forbidden or stale flow
-        first_resp_chunk = primed_chunk
-        if not first_resp_chunk:
-            try:
-                resp_timeout = 10.0 if (auth_code or b"/auth/" in initial_data[:200]) else 3.5
-                first_resp_chunk = await asyncio.wait_for(up_reader.read(65536), timeout=resp_timeout)
-            except Exception:
-                first_resp_chunk = b""
-            if first_resp_chunk == b"" and client_info.get('port'):
-                PORT_SSL_CACHE.pop(('127.0.0.1', client_info.get('port')), None)
-
-        # Automatic recovery for expired/stale login flow 404
-        is_stale_flow = (
-            b"/auth/login_flow/" in initial_data[:200] and 
-            first_resp_chunk and 
-            (b" 404 " in first_resp_chunk[:30] or b"404 Not Found" in first_resp_chunk[:30]) and
-            (b"Invalid flow specified" in first_resp_chunk or b"Invalid flow" in first_resp_chunk)
-        )
-        if is_stale_flow:
-            try:
-                req_body = initial_data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in initial_data else b""
-                data_dict = json.loads(req_body.decode('utf-8', errors='ignore'))
-                u_user = data_dict.get('username')
-                u_pass = data_dict.get('password')
-                u_client_id = data_dict.get('client_id') or f"https://{slug}.gavasah.com/"
-
-                if u_user and u_pass:
-                    try:
-                        up_writer.close()
-                        await up_writer.wait_closed()
-                    except Exception:
-                        pass
-
-                    # Step 1: Initialize new login flow on a fresh connection
-                    up_r1, up_w1, _ = await connect_upstream(client_info, b"")
-                    if up_r1 and up_w1:
-                        flow_init_body = json.dumps({
-                            "client_id": u_client_id,
-                            "handler": ["homeassistant", None],
-                            "redirect_uri": f"https://{slug}.gavasah.com/?auth_callback=1"
-                        }).encode('utf-8')
-                        host_hdr = f"{slug}.gavasah.com"
-                        flow_init_req = (
-                            f"POST /auth/login_flow HTTP/1.1\r\n"
-                            f"Host: {host_hdr}\r\n"
-                            f"Content-Type: application/json\r\n"
-                            f"Content-Length: {len(flow_init_body)}\r\n"
-                            f"Connection: close\r\n\r\n"
-                        ).encode('ascii') + flow_init_body
-                        up_w1.write(flow_init_req)
-                        await up_w1.drain()
-
-                        flow_resp = await read_full_http_response(b"", up_r1, timeout=6.0)
-                        try:
-                            up_w1.close()
-                            await up_w1.wait_closed()
-                        except Exception:
-                            pass
-
-                        if b"\r\n\r\n" in flow_resp:
-                            f_body = flow_resp.split(b"\r\n\r\n", 1)[1]
-                            f_dict = json.loads(f_body.decode('utf-8', errors='ignore'))
-                            new_flow_id = f_dict.get('flow_id')
-
-                            if new_flow_id:
-                                # Step 2: Submit credentials on a second fresh connection
-                                up_r2, up_w2, _ = await connect_upstream(client_info, b"")
-                                if up_r2 and up_w2:
-                                    cred_body = json.dumps({
-                                        "client_id": u_client_id,
-                                        "username": u_user,
-                                        "password": u_pass
-                                    }).encode('utf-8')
-                                    cred_req = (
-                                        f"POST /auth/login_flow/{new_flow_id} HTTP/1.1\r\n"
-                                        f"Host: {host_hdr}\r\n"
-                                        f"Content-Type: application/json\r\n"
-                                        f"Content-Length: {len(cred_body)}\r\n"
-                                        f"Connection: close\r\n\r\n"
-                                    ).encode('ascii') + cred_body
-                                    up_w2.write(cred_req)
-                                    await up_w2.drain()
-
-                                    healed_resp = await read_full_http_response(b"", up_r2, timeout=8.0)
-                                    try:
-                                        up_w2.close()
-                                        await up_w2.wait_closed()
-                                    except Exception:
-                                        pass
-
-                                    if healed_resp:
-                                        writer.write(healed_resp)
-                                        await writer.drain()
-                                        writer.close()
-                                        print(f"[LOGIN_FLOW_HEALED] slug={slug} flow_id={new_flow_id}", flush=True)
-                                        return
-            except Exception as ex:
-                print(f"[!] Login flow recovery exception for {slug}: {ex}", flush=True)
-
-        if not is_bypass and first_resp_chunk and (b"403 Forbidden" in first_resp_chunk or b"403: Forbidden" in first_resp_chunk):
-            cid = client_info.get('client_id') or slug
-            queue_client_command(cid, {"action": "unban_and_fix", "restart_core": True, "reason": "ingress_403_detected"})
-            
-            client_display = html.escape(client_info.get('name') or slug)
-            client_domain = html.escape(client_info.get('domain') or (slug + '.gavasah.com'))
-            resp_html = (
-                IP_BAN_HEALING_HTML_TEMPLATE
-                .replace("{client_display}", client_display)
-                .replace("{client_domain}", client_domain)
-                .replace("{client_id}", html.escape(cid))
-            )
-            resp = build_http_response(200, "OK", resp_html)
-            writer.write(resp)
-            await writer.drain()
-            writer.close()
+    finally:
+        if in_flight_evt:
+            in_flight_evt.set()
+            _IN_FLIGHT_AUTH.pop(cache_key, None)
+        if up_writer:
             try:
                 up_writer.close()
                 await up_writer.wait_closed()
             except Exception:
                 pass
-            return
 
-        # If it is a token exchange request, handle atomically without piping
-        if auth_code:
-            # Read the complete HTTP response from upstream
-            resp_bytes = await read_full_http_response(first_resp_chunk, up_reader, timeout=12.0)
+
+async def handle_connection(reader, writer):
+    client_buf = bytearray()
+    try:
+        while True:
             try:
-                with open("/tmp/ingress_auth.log", "a") as f_log:
-                    f_log.write(f"PROBE_RESP: slug={slug} auth_code={auth_code} resp_len={len(resp_bytes)} status={repr(resp_bytes[:35])}\n")
-            except Exception:
-                pass
-
-            # Check if 200 OK
-            if b"200 OK" in resp_bytes or b"200 " in resp_bytes:
-                _AUTH_TOKEN_CACHE[auth_code] = (time.time(), resp_bytes)
-                _SLUG_TOKEN_CACHE[slug] = (time.time(), resp_bytes)
-                print(f"[AUTH_TOKEN_SAVED] slug={slug} code={auth_code[:10]} len={len(resp_bytes)}", flush=True)
-            elif (b"400 " in resp_bytes or b"400 Bad Request" in resp_bytes) and slug in _SLUG_TOKEN_CACHE:
-                # Upstream rejected duplicate code, but we have a valid active token for this slug!
-                cached_slug = _SLUG_TOKEN_CACHE[slug]
-                if time.time() - cached_slug[0] < 600.0:
-                    print(f"[AUTH_TOKEN_HEALED] Overrode 400 with active cached token for slug={slug}", flush=True)
-                    resp_bytes = cached_slug[1]
-
-            # Signal any in-flight waiters
-            evt = _IN_FLIGHT_AUTH.pop(auth_code, None)
-            if evt:
-                evt.set()
-
-            writer.write(resp_bytes)
-            await writer.drain()
-            writer.close()
-            try: up_writer.close()
-            except Exception: pass
-            return
-
-        # If this was an /auth/ non-websocket HTTP request (e.g. login_flow or token), handle atomically and close
-        is_auth_req = (b"/auth/" in initial_data[:200]) and not (b"Upgrade: websocket" in initial_data or b"upgrade: websocket" in initial_data)
-        if is_auth_req:
-            full_auth_resp = await read_full_http_response(first_resp_chunk, up_reader, timeout=12.0)
-            if (b"200 OK" in full_auth_resp or b"200 " in full_auth_resp) and b'"access_token"' in full_auth_resp:
-                _SLUG_TOKEN_CACHE[slug] = (time.time(), full_auth_resp)
-                if auth_code:
-                    _AUTH_TOKEN_CACHE[auth_code] = (time.time(), full_auth_resp)
-                print(f"[AUTH_SAVED_ATOMIC] slug={slug} len={len(full_auth_resp)}", flush=True)
-            elif (b"400 " in full_auth_resp or b"400 Bad Request" in full_auth_resp) and slug in _SLUG_TOKEN_CACHE:
-                cached_s = _SLUG_TOKEN_CACHE.get(slug)
-                if cached_s and (time.time() - cached_s[0] < 600.0):
-                    print(f"[AUTH_HEALED_ATOMIC] Overrode 400 Invalid code with cached token for slug={slug}", flush=True)
-                    full_auth_resp = cached_s[1]
-            writer.write(full_auth_resp)
-            await writer.drain()
-            writer.close()
-            try: up_writer.close()
-            except Exception: pass
-            return
-
-        # Pass through normal response chunk if one was read
-        if first_resp_chunk:
-            writer.write(first_resp_chunk)
-            await writer.drain()
-
-        async def pipe_upstream(src, dst):
-            try:
-                while True:
-                    buf = await src.read(65536)
-                    if not buf:
-                        break
-                    dst.write(buf)
-                    await dst.drain()
-            except Exception:
-                pass
-            finally:
-                try: dst.close()
-                except: pass
-
-        async def pipe_downstream(src, dst):
-            is_ws = False
-            try:
-                while True:
-                    buf = await src.read(65536)
-                    if not buf:
-                        break
-                    if not is_ws:
-                        if b"101 Switching Protocols" in buf[:35]:
-                            is_ws = True
-                        elif b'"access_token"' in buf and (b"200 OK" in buf[:35] or b" 200 " in buf[:35]):
-                            if slug:
-                                _SLUG_TOKEN_CACHE[slug] = (time.time(), bytes(buf))
-                        elif (b"400 " in buf[:35] or b"400 Bad Request" in buf[:35]) and (b'"Invalid code"' in buf or b'invalid_request' in buf):
-                            if slug and slug in _SLUG_TOKEN_CACHE:
-                                cached_s = _SLUG_TOKEN_CACHE[slug]
-                                if time.time() - cached_s[0] < 60.0:
-                                    buf = cached_s[1]
-                    dst.write(buf)
-                    await dst.drain()
-            except Exception:
-                pass
-            finally:
-                try: dst.close()
-                except: pass
-
-        await asyncio.gather(pipe_upstream(reader, up_writer), pipe_downstream(up_reader, writer))
+                req = await read_http_request(reader, client_buf, timeout=65.0)
+            except asyncio.TimeoutError:
+                break
+            if not req:
+                break
+            keep_open = await _handle_single_http_request(req, reader, writer, client_buf)
+            if not keep_open:
+                break
     except Exception:
         pass
     finally:
         try:
-            if 'auth_code' in locals() and auth_code:
-                evt = _IN_FLIGHT_AUTH.pop(auth_code, None)
-                if evt and not evt.is_set():
-                    evt.set()
+            writer.close()
+            await writer.wait_closed()
         except Exception:
             pass
-        try: writer.close()
-        except: pass
+
 
 async def main():
-    server = await asyncio.start_server(handle_connection, '0.0.0.0', 10000)
+    server = await asyncio.start_server(handle_connection, "0.0.0.0", 10000)
     print("[*] GAVASAH Autonomous Dynamic Ingress Dispatcher active on port 10000...", flush=True)
     async with server:
         await server.serve_forever()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     asyncio.run(main())

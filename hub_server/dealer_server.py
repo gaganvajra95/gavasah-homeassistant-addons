@@ -13970,30 +13970,41 @@ class DealerPortalHandler(http.server.BaseHTTPRequestHandler):
 
     def get_authenticated_user(self):
         """Extract session token from Cookie or Authorization header and return user profile."""
+        candidate_tokens = []
         cookie_header = self.headers.get('Cookie', '')
-        token = None
         if cookie_header:
             for part in cookie_header.split(';'):
                 part = part.strip()
                 if part.startswith('gavasah_session='):
-                    token = part.split('=', 1)[1].strip()
+                    ct = part.split('=', 1)[1].strip()
+                    if ct and ct not in candidate_tokens:
+                        candidate_tokens.append(ct)
                     break
 
-        if not token:
-            auth_header = self.headers.get('Authorization', '')
-            if auth_header.startswith('Bearer '):
-                token = auth_header.split('Bearer ', 1)[1].strip()
+        auth_header = self.headers.get('Authorization', '')
+        if auth_header.startswith('Bearer '):
+            bt = auth_header.split('Bearer ', 1)[1].strip()
+            if bt and bt not in candidate_tokens:
+                candidate_tokens.append(bt)
 
-        if not token:
-            return None
-
-        session = get_session(token)
-        if not session:
+        if not candidate_tokens:
             return None
 
         now = int(time.time())
-        if now > session.get('expires_at', 0):
-            delete_session(token)
+        session = None
+        token = None
+        for cand in candidate_tokens:
+            s = get_session(cand)
+            if not s:
+                continue
+            if now > s.get('expires_at', 0):
+                delete_session(cand)
+                continue
+            session = s
+            token = cand
+            break
+
+        if not session:
             return None
 
         user_id = session.get('user_id')
