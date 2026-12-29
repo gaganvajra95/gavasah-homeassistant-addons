@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.16] - 2026-12-30
+### Changed
+- **Instant Room Name -> Emergency Message Sync**: Changing any slot's **Editable Room / Entity Name** immediately updates its **Emergency WhatsApp Message** field live while typing (plus the Sample WhatsApp Preview when Slot 1 changes), while preserving purely manual custom messages that do not reference the room name.
+
 ## [1.5.15] - 2026-12-30
 ### Added
 - **Editable House Name Slot**: Added a House / Property Name field in the `Panic Alert System` tab that defaults automatically to the site name registered in the Dealer Dashboard (`client_name`), while letting homeowners customize or restore the Dealer default at any time.

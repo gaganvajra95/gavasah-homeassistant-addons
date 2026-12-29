@@ -772,11 +772,58 @@ function restoreDealerHouseName() {
   updatePanicPreviewBox();
 }
 
+function defaultPanicMessage(roomName) {
+  const r = (roomName || '').trim() || 'Room';
+  return `Emergency help is needed in the ${r} right now! Please check in or call immediately.`;
+}
+
+function isDefaultPanicMsg(msg) {
+  const m = String(msg || '').trim();
+  return !m
+    || /^Emergency help is needed in the .+ right now! Please check in or call immediately\.$/.test(m)
+    || /^URGENT PANIC ALERT \(.+\): Emergency triggered\. Immediate assistance required!$/.test(m);
+}
+
 function editPanicSlotField(slotNum, field, val) {
   if (!panicDraft) return;
   const item = panicDraft.slots.find(s => Number(s.slot) === Number(slotNum));
   if (item) {
-    item[field] = val;
+    if (field === 'room_name') {
+      const oldRoom = (item.room_name || '').trim();
+      const newRoomLabel = (val || '').trim() || ('Slot ' + slotNum);
+      const curMsg = String(item.message || '').trim();
+      let nextMsg = null;
+
+      if (isDefaultPanicMsg(curMsg)) {
+        delete item._msgRoomTemplate;
+        nextMsg = defaultPanicMessage(newRoomLabel);
+      } else {
+        if (!item._msgRoomTemplate && oldRoom.length >= 2) {
+          const escRe = oldRoom.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const re = new RegExp(escRe, 'gi');
+          if (re.test(curMsg)) {
+            item._msgRoomTemplate = curMsg.replace(re, '__GAVASAH_ROOM_TOKEN__');
+          }
+        }
+        if (item._msgRoomTemplate) {
+          nextMsg = item._msgRoomTemplate.split('__GAVASAH_ROOM_TOKEN__').join(newRoomLabel);
+        }
+      }
+
+      item.room_name = val;
+      if (nextMsg !== null) {
+        item.message = nextMsg;
+        const ta = document.getElementById('panic-msg-' + slotNum);
+        if (ta && document.activeElement !== ta) {
+          ta.value = nextMsg;
+        }
+      }
+    } else if (field === 'message') {
+      delete item._msgRoomTemplate;
+      item.message = val;
+    } else {
+      item[field] = val;
+    }
     panicDirty = true;
     updatePanicDirtyBadge();
     if (Number(slotNum) === 1) updatePanicPreviewBox();
@@ -920,7 +967,7 @@ function renderPanicTab(data, pdata) {
           <div style="font-size:11px;color:var(--muted);margin-top:4px;">Last fired: ${esc(lastTs)}</div>
         </td>
         <td style="min-width:290px;">
-          <textarea class="panic-textarea" maxlength="400"
+          <textarea id="panic-msg-${s.slot}" class="panic-textarea" maxlength="400"
                     placeholder="Emergency WhatsApp message sent to all 10 mobile numbers when triggered..."
                     oninput="editPanicSlotField(${s.slot}, 'message', this.value)">${esc(s.message || '')}</textarea>
         </td>

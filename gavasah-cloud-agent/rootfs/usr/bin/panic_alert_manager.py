@@ -545,12 +545,19 @@ def save_panic_settings(payload, opts=None, default_house_name="", log_fn=None):
         for s in cfg["slots"]:
             upd = by_num.get(s["slot"])
             if upd:
+                old_rname = s["room_name"]
                 rname = str(upd.get("room_name") or "").strip()[:60]
+                room_changed = bool(rname and rname != old_rname)
                 if rname:
                     s["room_name"] = rname
                 if "message" in upd:
                     msg = str(upd.get("message") or "").strip()[:400]
-                    s["message"] = msg or _default_message(s["room_name"])
+                    if not msg or (room_changed and msg == _default_message(old_rname)):
+                        s["message"] = _default_message(s["room_name"])
+                    else:
+                        s["message"] = msg
+                elif room_changed and (not s.get("message") or s.get("message") == _default_message(old_rname)):
+                    s["message"] = _default_message(s["room_name"])
                 if "enabled" in upd:
                     s["enabled"] = bool(upd["enabled"])
 
